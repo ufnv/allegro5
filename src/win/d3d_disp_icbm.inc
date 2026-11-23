@@ -108,3 +108,36 @@ static void icbm_index_range(const int *indices, int num, int *min_idx, int *max
    *min_idx = lo;
    *max_idx = hi;
 }
+
+
+/* ---- Stream and dynamic buffers on Direct3D 9Ex --------------------------
+ *
+ * On 9Ex the buffers that were managed are default-pool ones
+ * (_al_d3d_icbm_managed_pool, d3d_hdr_icbm.inc), without a copy in RAM. A
+ * lock of one the GPU still reads waits for the GPU. Stream and dynamic
+ * buffers (rewritten every frame: ICBM's explosions, trajectories, areas)
+ * are D3DUSAGE_DYNAMIC there, and a write-only lock of all of one discards
+ * it: the driver hands new memory at once. Plain Direct3D 9: unchanged
+ * (managed, the lock writes the runtime's RAM copy).
+ */
+static DWORD icbm_buffer_usage(int flags)
+{
+   DWORD usage = !(flags & ALLEGRO_PRIM_BUFFER_READWRITE) ? D3DUSAGE_WRITEONLY : 0;
+
+   if (_al_d3d_icbm_is_9ex() && (flags & (ALLEGRO_PRIM_BUFFER_STREAM | ALLEGRO_PRIM_BUFFER_DYNAMIC)))
+      usage |= D3DUSAGE_DYNAMIC;
+   return usage;
+}
+
+/* The Lock flags for an Allegro lock (bytes): D3DLOCK_DISCARD for a
+ * write-only lock of a whole dynamic buffer.
+ */
+static DWORD icbm_buffer_lock_flags(DWORD usage, UINT buffer_bytes, int lock_flags, int lock_offset, int lock_length)
+{
+   DWORD flags = lock_flags == ALLEGRO_LOCK_READONLY ? D3DLOCK_READONLY : 0;
+
+   if ((usage & D3DUSAGE_DYNAMIC) && lock_flags == ALLEGRO_LOCK_WRITEONLY &&
+         lock_offset == 0 && (lock_length == 0 || (UINT)lock_length >= buffer_bytes))
+      flags |= D3DLOCK_DISCARD;
+   return flags;
+}

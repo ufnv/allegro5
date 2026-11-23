@@ -1941,6 +1941,8 @@ static ALLEGRO_DISPLAY *d3d_create_display(int w, int h)
    icbm_hdr_prepare_d3d(); /* ICBM */
    al_lock_mutex(present_mutex);
    display = d3d_create_display_locked(w, h);
+   if (!display && icbm_d3d9ex_fall_back()) /* ICBM: no display on 9Ex: plain Direct3D 9 */
+      display = d3d_create_display_locked(w, h);
    win_display = (ALLEGRO_DISPLAY_WIN *)display;
    al_unlock_mutex(present_mutex);
 
@@ -2493,6 +2495,7 @@ static ALLEGRO_BITMAP *d3d_create_bitmap(ALLEGRO_DISPLAY *d,
 
    bitmap->pitch =
       _al_get_least_multiple(w, block_width) / block_width * block_size;
+   if (!_al_d3d_icbm_lean(format, flags)) /* ICBM: a lean bitmap has no memory copy (d3d_bmp_icbm.inc) */
    bitmap->memory = (unsigned char *)al_malloc(
       bitmap->pitch * _al_get_least_multiple(h, block_height) / block_height);
 
@@ -2504,6 +2507,7 @@ static ALLEGRO_BITMAP *d3d_create_bitmap(ALLEGRO_DISPLAY *d,
    extra->is_backbuffer = false;
    extra->render_target = NULL;
    extra->system_format = compressed ? ALLEGRO_PIXEL_FORMAT_ARGB_8888 : format;
+   extra->icbm_lean = _al_d3d_icbm_lean(format, flags); /* ICBM */
 
    extra->display = (ALLEGRO_DISPLAY_D3D *)d;
 
@@ -3697,7 +3701,7 @@ static bool d3d_create_vertex_buffer(ALLEGRO_VERTEX_BUFFER* buf, const void* ini
       fvf = 0;
    }
 
-   res = device->CreateVertexBuffer(stride * num_vertices, !(flags & ALLEGRO_PRIM_BUFFER_READWRITE) ? D3DUSAGE_WRITEONLY : 0,
+   res = device->CreateVertexBuffer(stride * num_vertices, icbm_buffer_usage(flags), /* ICBM: dynamic on 9Ex (d3d_disp_icbm.inc) */
                                     fvf, _al_d3d_icbm_managed_pool(), &d3d_vbuff, 0); /* ICBM: was D3DPOOL_MANAGED */
    if (res != D3D_OK) {
       ALLEGRO_WARN("CreateVertexBuffer failed: %ld.\n", res);
@@ -3730,7 +3734,7 @@ static bool d3d_create_index_buffer(ALLEGRO_INDEX_BUFFER* buf, const void* initi
 
    device = al_get_d3d_device(al_get_current_display());
 
-   res = device->CreateIndexBuffer(num_indices * buf->index_size, !(flags & ALLEGRO_PRIM_BUFFER_READWRITE) ? D3DUSAGE_WRITEONLY : 0,
+   res = device->CreateIndexBuffer(num_indices * buf->index_size, icbm_buffer_usage(flags), /* ICBM: dynamic on 9Ex (d3d_disp_icbm.inc) */
                                    buf->index_size == 4 ? D3DFMT_INDEX32 : D3DFMT_INDEX16, _al_d3d_icbm_managed_pool(), &d3d_ibuff, 0); /* ICBM: was D3DPOOL_MANAGED */
    if (res != D3D_OK) {
       ALLEGRO_WARN("CreateIndexBuffer failed: %ld.\n", res);
@@ -3760,7 +3764,8 @@ static void d3d_destroy_index_buffer(ALLEGRO_INDEX_BUFFER* buf)
 
 static void* d3d_lock_vertex_buffer(ALLEGRO_VERTEX_BUFFER* buf)
 {
-   DWORD flags = buf->common.lock_flags == ALLEGRO_LOCK_READONLY ? D3DLOCK_READONLY : 0;
+   D3DVERTEXBUFFER_DESC desc; /* ICBM: discard a whole dynamic buffer (d3d_disp_icbm.inc) */
+   DWORD flags = ((IDirect3DVertexBuffer9*)buf->common.handle)->GetDesc(&desc) == D3D_OK ? icbm_buffer_lock_flags(desc.Usage, desc.Size, buf->common.lock_flags, buf->common.lock_offset, buf->common.lock_length) : (buf->common.lock_flags == ALLEGRO_LOCK_READONLY ? D3DLOCK_READONLY : 0); /* ICBM */
    HRESULT res;
 
    res = ((IDirect3DVertexBuffer9*)buf->common.handle)->Lock((UINT)buf->common.lock_offset, (UINT)buf->common.lock_length, &buf->common.locked_memory, flags);
@@ -3774,7 +3779,8 @@ static void* d3d_lock_vertex_buffer(ALLEGRO_VERTEX_BUFFER* buf)
 
 static void* d3d_lock_index_buffer(ALLEGRO_INDEX_BUFFER* buf)
 {
-   DWORD flags = buf->common.lock_flags == ALLEGRO_LOCK_READONLY ? D3DLOCK_READONLY : 0;
+   D3DINDEXBUFFER_DESC desc; /* ICBM: discard a whole dynamic buffer (d3d_disp_icbm.inc) */
+   DWORD flags = ((IDirect3DIndexBuffer9*)buf->common.handle)->GetDesc(&desc) == D3D_OK ? icbm_buffer_lock_flags(desc.Usage, desc.Size, buf->common.lock_flags, buf->common.lock_offset, buf->common.lock_length) : (buf->common.lock_flags == ALLEGRO_LOCK_READONLY ? D3DLOCK_READONLY : 0); /* ICBM */
    HRESULT res;
 
    res = ((IDirect3DIndexBuffer9*)buf->common.handle)->Lock((UINT)buf->common.lock_offset, (UINT)buf->common.lock_length, &buf->common.locked_memory, flags);

@@ -45,6 +45,9 @@ AL_FUNC(int,  al_get_display_hdr, (ALLEGRO_DISPLAY *display));
 AL_FUNC(void, al_set_display_hdr_enabled, (ALLEGRO_DISPLAY *display, bool enabled));
 AL_FUNC(void, al_get_display_hdr_levels, (ALLEGRO_DISPLAY *display, float *sdr_white_nits, float *max_nits));
 AL_FUNC(void, al_set_display_hdr_levels, (ALLEGRO_DISPLAY *display, float sdr_white_nits, float max_nits));
+/* ICBM: Direct3D 9Ex unless switched off (src/win/d3d_hdr_icbm.inc); lean bitmaps without RAM copies (src/win/d3d_bmp_icbm.inc) */
+AL_FUNC(void, al_set_new_display_d3d9ex, (bool on));
+AL_FUNC(bool, al_get_d3d9ex, (void));
 AL_FUNC(LPDIRECT3DTEXTURE9, al_get_d3d_system_texture, (ALLEGRO_BITMAP *));
 AL_FUNC(LPDIRECT3DTEXTURE9, al_get_d3d_video_texture,  (ALLEGRO_BITMAP *));
 AL_FUNC(bool,               al_have_d3d_non_pow2_texture_support,   (void));

@@ -245,6 +245,8 @@ static void d3d_sync_bitmap_memory(ALLEGRO_BITMAP *bitmap)
    LPDIRECT3DTEXTURE9 texture;
    int bitmap_format = al_get_bitmap_format(bitmap);
 
+   if (!bitmap->memory) return; /* ICBM: a lean bitmap has no memory copy */
+
    if (_al_d3d_render_to_texture_supported() &&
        !_al_pixel_format_is_compressed(bitmap_format))
       texture = d3d_bmp->system_texture;
@@ -279,6 +281,7 @@ static void d3d_sync_bitmap_texture(ALLEGRO_BITMAP *bitmap,
    int bitmap_format = al_get_bitmap_format(bitmap);
 
    if (bitmap->parent) return;
+   if (!bitmap->memory || !d3d_bmp->system_texture) return; /* ICBM: lean bitmap: nothing to copy */
 
    rect.left = x;
    rect.top = y;
@@ -316,6 +319,7 @@ static void d3d_do_upload(ALLEGRO_BITMAP *bmp, int x, int y, int width,
    if (_al_d3d_render_to_texture_supported()
          && !_al_pixel_format_is_compressed(al_get_bitmap_format(bmp))) {
       ALLEGRO_BITMAP_EXTRA_D3D *d3d_bitmap = get_extra(bmp);
+      if (!d3d_bitmap->system_texture) return; /* ICBM: lean bitmap without staging: the texture is current */
       if (d3d_bitmap->display->device->UpdateTexture(
             (IDirect3DBaseTexture9 *)d3d_bitmap->system_texture,
             (IDirect3DBaseTexture9 *)d3d_bitmap->video_texture) != D3D_OK) {
@@ -332,6 +336,8 @@ static void d3d_do_upload(ALLEGRO_BITMAP *bmp, int x, int y, int width,
 void _al_d3d_release_default_pool_textures(ALLEGRO_DISPLAY *disp)
 {
    unsigned int i;
+
+   if (_al_d3d_icbm_is_9ex()) return; /* ICBM: 9Ex keeps default-pool resources over a reset (as the buffers on it, d3d_hdr_icbm.inc) */
 
    for (i = 0; i < disp->bitmaps._size; i++) {
       ALLEGRO_BITMAP **bptr = (ALLEGRO_BITMAP **)_al_vector_ref(&disp->bitmaps, i);
@@ -422,6 +428,8 @@ static bool d3d_create_textures(ALLEGRO_DISPLAY_D3D *disp, int w, int h,
    }
 }
 
+#include "d3d_bmp_icbm.inc" /* ICBM: lean bitmaps */
+
 static ALLEGRO_BITMAP
    *d3d_create_bitmap_from_surface(LPDIRECT3DSURFACE9 surface,
    int format, int flags)
@@ -453,6 +461,12 @@ static ALLEGRO_BITMAP
 
    extra = get_extra(bitmap);
 
+   if (extra->icbm_lean && !icbm_make_staging(extra)) { /* ICBM */
+      surface->UnlockRect();
+      al_destroy_bitmap(bitmap);
+      return NULL;
+   }
+
    if (extra->system_texture->LockRect(0, &sys_locked_rect, 0, 0) != D3D_OK) {
       surface->UnlockRect();
       al_destroy_bitmap(bitmap);
@@ -477,6 +491,7 @@ static ALLEGRO_BITMAP
          (IDirect3DBaseTexture9 *)extra->video_texture) != D3D_OK) {
       ALLEGRO_ERROR("d3d_create_bitmap_from_surface: Couldn't update texture.\n");
    }
+   if (extra->icbm_lean) icbm_drop_staging(extra); /* ICBM */
 
    return bitmap;
 }
@@ -501,6 +516,8 @@ static bool _al_d3d_sync_bitmap(ALLEGRO_BITMAP *dest)
    }
 
    d3d_dest = get_extra(dest);
+
+   if (d3d_dest->icbm_lean && !icbm_make_staging(d3d_dest)) return false; /* ICBM: lean bitmap: staging for the read-back */
 
    if (d3d_dest->system_texture == NULL || d3d_dest->video_texture == NULL) {
       ALLEGRO_ERROR("A texture is null.\n");
@@ -560,6 +577,7 @@ static void d3d_backup_dirty_bitmap(ALLEGRO_BITMAP *bitmap)
    ALLEGRO_DISPLAY_D3D *d3d_display = (ALLEGRO_DISPLAY_D3D *)display;
 
    if (!bitmap->dirty) return; /* ICBM: nothing to back up, so no mutex (al_backup_dirty_bitmaps calls this for every bitmap of the display at each flip) */
+   if (get_extra(bitmap)->icbm_lean) { bitmap->dirty = false; return; } /* ICBM: a lean bitmap is not backed up (d3d_bmp_icbm.inc) */
 
    if (d3d_display->device_lost)
       return;
@@ -604,6 +622,11 @@ bool _al_d3d_recreate_bitmap_textures(ALLEGRO_DISPLAY_D3D *disp)
       ALLEGRO_BITMAP_EXTRA_D3D *extra = get_extra(bmp);
 
       if ((void *)_al_get_bitmap_display(bmp) == (void *)disp) {
+         if (extra->icbm_lean) { /* ICBM: a new cleared texture, nothing to fill it from */
+            if (!icbm_recreate_lean(disp, bmp))
+               return false;
+            continue;
+         }
          int block_width =
             al_get_pixel_block_width(al_get_bitmap_format(bmp));
          int block_height =
@@ -632,6 +655,8 @@ bool _al_d3d_recreate_bitmap_textures(ALLEGRO_DISPLAY_D3D *disp)
 void _al_d3d_refresh_texture_memory(ALLEGRO_DISPLAY *display)
 {
    unsigned int i;
+
+   if (_al_d3d_icbm_is_9ex()) return; /* ICBM: 9Ex kept every default-pool texture over the reset (none released) */
 
    /* Refresh video hardware textures */
    for (i = 0; i < display->bitmaps._size; i++) {
@@ -708,17 +733,19 @@ static bool d3d_upload_bitmap(ALLEGRO_BITMAP *bitmap)
       ASSERT(d3d_bmp->texture_w % block_width == 0);
       ASSERT(d3d_bmp->texture_h % block_height == 0);
 
-      if (d3d_bmp->video_texture == 0)
+      if (d3d_bmp->video_texture == 0) {
          if (!d3d_create_textures(d3d_bmp->display,
                d3d_bmp->texture_w,
                d3d_bmp->texture_h,
                al_get_bitmap_flags(bitmap),
                &d3d_bmp->video_texture,
-               &d3d_bmp->system_texture,
+               d3d_bmp->icbm_lean ? NULL : &d3d_bmp->system_texture, /* ICBM: a lean bitmap has a system texture only while locked */
                bitmap_format,
                system_format)) {
             return false;
          }
+         if (d3d_bmp->icbm_lean) icbm_clear_texture(bitmap, d3d_bmp); /* ICBM */
+      }
 
       d3d_bmp->initialized = true;
    }
@@ -871,6 +898,8 @@ static ALLEGRO_LOCKED_REGION *d3d_lock_region(ALLEGRO_BITMAP *bitmap,
           * Sync bitmap->memory with texture
           */
          bitmap->locked = false;
+         if (!icbm_lock_prepare(bitmap, x, y, w, h, flags)) /* ICBM: a lean bitmap's staging texture */
+            return NULL;
          if (!(flags & ALLEGRO_LOCK_WRITEONLY) && !_al_d3d_sync_bitmap(bitmap)) {
             return NULL;
          }
@@ -937,8 +966,10 @@ static void d3d_unlock_region(ALLEGRO_BITMAP *bitmap)
       else
          texture = d3d_bmp->video_texture;
       texture->UnlockRect(0);
-      if (bitmap->lock_flags & ALLEGRO_LOCK_READONLY)
+      if (bitmap->lock_flags & ALLEGRO_LOCK_READONLY) {
+         icbm_after_unlock(bitmap); /* ICBM */
          return;
+      }
 
       if (compressed) {
          int block_width = al_get_pixel_block_width(bitmap_format);
@@ -957,6 +988,7 @@ static void d3d_unlock_region(ALLEGRO_BITMAP *bitmap)
       else {
          d3d_do_upload(bitmap, bitmap->lock_x, bitmap->lock_y,
             bitmap->lock_w, bitmap->lock_h, false);
+         icbm_after_unlock(bitmap); /* ICBM */
       }
    }
 }

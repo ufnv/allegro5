@@ -30,6 +30,8 @@ typedef struct ALLEGRO_BITMAP_EXTRA_D3D
    IDirect3DSurface9 *render_target;
 
    bool dirty;
+   bool icbm_lean; /* ICBM: no RAM copies, the system texture only while locked (src/win/d3d_bmp_icbm.inc) */
+   int icbm_locks; /* ICBM: locks so far (a lean bitmap keeps its system texture from the second) */
 } ALLEGRO_BITMAP_EXTRA_D3D;
 
 typedef struct ALLEGRO_DISPLAY_D3D
@@ -94,6 +96,8 @@ void _al_d3d_destroy_bitmap(ALLEGRO_BITMAP *bitmap);
 /* ICBM: Direct3D 9Ex has no managed pool (src/win/d3d_hdr_icbm.inc). */
 D3DPOOL _al_d3d_icbm_managed_pool(void);
 DWORD _al_d3d_icbm_managed_texture_usage(void);
+bool _al_d3d_icbm_is_9ex(void); /* ICBM: the Direct3D object (and so the device) is a 9Ex one */
+bool _al_d3d_icbm_lean(int format, int flags); /* ICBM: a bitmap of these keeps no RAM copies (src/win/d3d_bmp_icbm.inc) */
 void _al_d3d_update_render_state(ALLEGRO_DISPLAY *display);
 
 bool _al_hlsl_set_projview_matrix(LPD3DXEFFECT effect,
