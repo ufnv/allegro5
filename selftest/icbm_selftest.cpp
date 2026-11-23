@@ -11,6 +11,7 @@
 #include <allegro5/allegro_opengl.h>
 #include <allegro5/allegro_windows.h>
 #include <windows.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -778,6 +779,194 @@ static void test_d3d_backup_skip(void)
    al_destroy_bitmap(scratch);
 }
 
+/* topic 21: lean bitmaps (src/win/d3d_bmp_icbm.inc) - no bitmap->memory, a
+ * system texture only while locked (kept from the second lock) - on 9Ex for
+ * every bitmap, on plain Direct3D 9 for ALLEGRO_NO_PRESERVE_TEXTURE ones;
+ * stream/dynamic buffers on 9Ex (d3d_disp_icbm.inc). */
+static size_t private_bytes(void)
+{
+   PROCESS_MEMORY_COUNTERS_EX pmc;
+   memset(&pmc, 0, sizeof pmc);
+   pmc.cb = sizeof pmc;
+   GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc);
+   return pmc.PrivateUsage;
+}
+
+static void px(ALLEGRO_BITMAP *b, int x, int y, unsigned char *r, unsigned char *g, unsigned char *bl, unsigned char *a)
+{
+   al_unmap_rgba(al_get_pixel(b, x, y), r, g, bl, a);
+}
+
+static void fill_lock(ALLEGRO_BITMAP *b, int x, int y, int w, int h, unsigned int argb)
+{
+   ALLEGRO_LOCKED_REGION *lr = al_lock_bitmap_region(b, x, y, w, h, ALLEGRO_PIXEL_FORMAT_ARGB_8888, ALLEGRO_LOCK_WRITEONLY);
+   if (!lr) return;
+   for (int j = 0; j < h; j++) {
+      unsigned int *row = (unsigned int *)((char *)lr->data + lr->pitch * j);
+      for (int i = 0; i < w; i++)
+         row[i] = argb;
+   }
+   al_unlock_bitmap(b);
+}
+
+static void test_d3d_lean(bool ex)
+{
+   printf("[lean bitmaps and buffers, %s]\n", ex ? "Direct3D 9Ex" : "plain Direct3D 9");
+   ALLEGRO_DISPLAY *d = al_get_current_display();
+   int old_flags = al_get_new_bitmap_flags();
+   int old_format = al_get_new_bitmap_format();
+   unsigned char r, g, b, a, sr, sg, sb, sa;
+
+   CHECK(al_get_d3d9ex() == ex, "al_get_d3d9ex() = %d", (int)al_get_d3d9ex());
+
+   al_set_new_bitmap_format(ALLEGRO_PIXEL_FORMAT_ARGB_8888);
+   al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+   ALLEGRO_BITMAP *kept = al_create_bitmap(64, 64);
+   al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_NO_PRESERVE_TEXTURE);
+   ALLEGRO_BITMAP *b1 = al_create_bitmap(64, 64);
+   ALLEGRO_BITMAP *b2 = al_create_bitmap(64, 64);
+   ALLEGRO_BITMAP *b3 = al_create_bitmap(64, 64);
+   ALLEGRO_BITMAP *b4 = al_create_bitmap(64, 64);
+   CHECK(kept && b1 && b2 && b3 && b4, "bitmaps created");
+   if (!(kept && b1 && b2 && b3 && b4)) return;
+
+   CHECK(!b1->memory && !al_get_d3d_system_texture(b1), "not preserved: no memory copy, no system texture (memory %p, system %p)",
+      (void *)b1->memory, (void *)al_get_d3d_system_texture(b1));
+   if (ex)
+      CHECK(!kept->memory && !al_get_d3d_system_texture(kept), "preserved on 9Ex: lean too (memory %p, system %p)",
+         (void *)kept->memory, (void *)al_get_d3d_system_texture(kept));
+   else
+      CHECK(kept->memory && al_get_d3d_system_texture(kept), "preserved on plain Direct3D 9: both copies as upstream");
+
+   /* a new lean bitmap is cleared */
+   px(b4, 10, 10, &r, &g, &b, &a);
+   CHECK(r == 0 && g == 0 && b == 0 && a == 0, "a new lean bitmap reads (0,0,0,0): (%d,%d,%d,%d)", r, g, b, a);
+   CHECK(!al_get_d3d_system_texture(b4), "its system texture let go after the first lock (a read)");
+
+   /* full write-only lock, then read */
+   fill_lock(b1, 0, 0, 64, 64, 0xFFFF0000);
+   CHECK(!al_get_d3d_system_texture(b1), "a full write: system texture let go after the unlock");
+   px(b1, 30, 30, &r, &g, &b, &a);
+   CHECK(r > 250 && g < 5 && b < 5 && a > 250, "full write reached the texture (%d,%d,%d,%d)", r, g, b, a);
+   CHECK(al_get_d3d_system_texture(b1) != NULL, "system texture kept from the second lock");
+
+   /* partial write-only lock keeps the rest */
+   fill_lock(b2, 0, 0, 64, 64, 0xFF00FF00);
+   fill_lock(b2, 10, 10, 20, 20, 0xFF0000FF);
+   px(b2, 5, 5, &r, &g, &b, &a);
+   px(b2, 15, 15, &sr, &sg, &sb, &sa);
+   CHECK(g > 250 && r < 5 && b < 5 && sb > 250 && sr < 5 && sg < 5,
+      "a partial write keeps the rest: outside (%d,%d,%d), inside (%d,%d,%d)", r, g, b, sr, sg, sb);
+
+   /* drawn on the GPU, read back */
+   al_set_target_bitmap(b3);
+   al_clear_to_color(al_map_rgb(255, 255, 0));
+   al_set_target_backbuffer(d);
+   px(b3, 40, 40, &r, &g, &b, &a);
+   CHECK(r > 250 && g > 250 && b < 5, "drawn into on the GPU, read back (%d,%d,%d)", r, g, b);
+
+   /* the preserved one: drawn, flipped, read */
+   al_set_target_bitmap(kept);
+   al_clear_to_color(al_map_rgb(0, 255, 255));
+   al_set_target_backbuffer(d);
+   al_flip_display();
+   px(kept, 1, 1, &r, &g, &b, &a);
+   CHECK(r < 5 && g > 250 && b > 250 && !kept->dirty, "preserved bitmap after a flip (%d,%d,%d), dirty %d", r, g, b, (int)kept->dirty);
+
+   /* a reset (resize): 9Ex keeps every texture; plain D3D9 refills the preserved one */
+   CHECK(al_resize_display(d, 360, 220), "display resized (device reset)");
+   al_acknowledge_resize(d);
+   al_set_target_backbuffer(d);
+   px(kept, 1, 1, &r, &g, &b, &a);
+   CHECK(r < 5 && g > 250 && b > 250, "preserved bitmap after the reset (%d,%d,%d)", r, g, b);
+   if (ex) {
+      px(b2, 5, 5, &r, &g, &b, &a);
+      px(b2, 15, 15, &sr, &sg, &sb, &sa);
+      CHECK(g > 250 && sb > 250, "9Ex: a lean not-preserved bitmap keeps its pixels over the reset (%d,%d,%d / %d,%d,%d)",
+         r, g, b, sr, sg, sb);
+   }
+   al_resize_display(d, 320, 200);
+   al_acknowledge_resize(d);
+   al_set_target_backbuffer(d);
+
+   /* memory: 32 bitmaps of 1024 x 1024, 4 MB each. Upstream kept 8 MB more of
+    * each in RAM (memory copy + system texture). On an integrated GPU the
+    * textures themselves (128 MB) are process memory too: the lean ones may
+    * grow by that, the preserved ones on plain Direct3D 9 (both copies) by
+    * 256 MB more. */
+   ALLEGRO_BITMAP *big[32];
+   size_t before = private_bytes();
+   for (int i = 0; i < 32; i++) {
+      big[i] = al_create_bitmap(1024, 1024);
+      if (big[i]) fill_lock(big[i], 0, 0, 1024, 1024, 0xFF808080);
+   }
+   double lean_mb = (double)(private_bytes() - before) / 1048576.0;
+   for (int i = 0; i < 32; i++)
+      if (big[i]) al_destroy_bitmap(big[i]);
+   CHECK(lean_mb < 128 + 48, "32 lean 1024x1024 bitmaps filled: private bytes +%.0f MB (at most the textures, 128 MB)", lean_mb);
+   if (!ex) {
+      al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+      before = private_bytes();
+      for (int i = 0; i < 32; i++) {
+         big[i] = al_create_bitmap(1024, 1024);
+         if (big[i]) fill_lock(big[i], 0, 0, 1024, 1024, 0xFF808080);
+      }
+      double kept_mb = (double)(private_bytes() - before) / 1048576.0;
+      for (int i = 0; i < 32; i++)
+         if (big[i]) al_destroy_bitmap(big[i]);
+      al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_NO_PRESERVE_TEXTURE);
+      CHECK(kept_mb > lean_mb + 128, "the same preserved (upstream's two copies): +%.0f MB, %.0f MB more than lean", kept_mb, kept_mb - lean_mb);
+   }
+
+   /* a dynamic vertex buffer rewritten frame after frame (D3DLOCK_DISCARD on 9Ex), then a partial lock */
+   ALLEGRO_VERTEX_BUFFER *vb = al_create_vertex_buffer(NULL, NULL, 6, ALLEGRO_PRIM_BUFFER_DYNAMIC);
+   CHECK(vb != NULL, "dynamic vertex buffer created");
+   if (vb) {
+      int good = 0;
+      const ALLEGRO_COLOR cols[3] = { al_map_rgb(255, 0, 0), al_map_rgb(0, 255, 0), al_map_rgb(0, 0, 255) };
+      for (int f = 0; f < 3; f++) {
+         ALLEGRO_VERTEX *v = (ALLEGRO_VERTEX *)al_lock_vertex_buffer(vb, 0, 6, ALLEGRO_LOCK_WRITEONLY);
+         if (!v) break;
+         const float tri[6][2] = { {0, 0}, {60, 0}, {0, 60}, {100, 100}, {160, 100}, {100, 160} };
+         for (int k = 0; k < 6; k++) {
+            memset(&v[k], 0, sizeof v[k]);
+            v[k].x = tri[k][0]; v[k].y = tri[k][1]; v[k].color = cols[f];
+         }
+         al_unlock_vertex_buffer(vb);
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_draw_vertex_buffer(vb, NULL, 0, 6, ALLEGRO_PRIM_TRIANGLE_LIST);
+         ALLEGRO_COLOR c = al_get_pixel(al_get_backbuffer(d), 10, 10);
+         al_unmap_rgb(c, &r, &g, &b);
+         unsigned char er, eg, eb;
+         al_unmap_rgb(cols[f], &er, &eg, &eb);
+         if (abs(r - er) < 5 && abs(g - eg) < 5 && abs(b - eb) < 5) good++;
+         al_flip_display();
+      }
+      CHECK(good == 3, "rewritten whole every frame: %d of 3 frames drew the new data", good);
+
+      ALLEGRO_VERTEX *v = (ALLEGRO_VERTEX *)al_lock_vertex_buffer(vb, 3, 3, ALLEGRO_LOCK_WRITEONLY);
+      if (v) {
+         for (int k = 0; k < 3; k++) v[k].color = al_map_rgb(255, 255, 255);
+         al_unlock_vertex_buffer(vb);
+      }
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_draw_vertex_buffer(vb, NULL, 0, 6, ALLEGRO_PRIM_TRIANGLE_LIST);
+      al_unmap_rgb(al_get_pixel(al_get_backbuffer(d), 10, 10), &r, &g, &b);
+      al_unmap_rgb(al_get_pixel(al_get_backbuffer(d), 110, 110), &sr, &sg, &sb);
+      CHECK(v && b > 250 && r < 5 && sr > 250 && sg > 250 && sb > 250,
+         "a partial lock keeps the rest: first triangle (%d,%d,%d), rewritten one (%d,%d,%d)", r, g, b, sr, sg, sb);
+      al_destroy_vertex_buffer(vb);
+   }
+
+   al_destroy_bitmap(kept);
+   al_destroy_bitmap(b1);
+   al_destroy_bitmap(b2);
+   al_destroy_bitmap(b3);
+   al_destroy_bitmap(b4);
+   al_set_new_bitmap_flags(old_flags);
+   al_set_new_bitmap_format(old_format);
+}
+
 /* topic 17: after a draw on OpenGL the user attribute arrays are disabled too,
  * so a later shader that has no such attribute cannot leave one enabled on a
  * stale buffer (the NVIDIA driver read past it). */
@@ -859,9 +1048,11 @@ static void test_gl_destroy_waits(void)
    CHECK(worst < 3.0, "slowest destroy %.3f s", worst);
 }
 
-static void run_display_tests(int api_flag, const char *api, const char *ttf)
+static void run_display_tests(int api_flag, const char *api, const char *ttf, bool d3d9ex = false)
 {
    bool is_opengl = api_flag == ALLEGRO_OPENGL;
+   if (!is_opengl)
+      al_set_new_display_d3d9ex(d3d9ex);
    printf("\n===== %s display =====\n", api);
    al_set_new_display_flags(api_flag | ALLEGRO_WINDOWED);
    al_set_new_display_option(ALLEGRO_DEPTH_SIZE, 16, ALLEGRO_SUGGEST);
@@ -882,8 +1073,10 @@ static void run_display_tests(int api_flag, const char *api, const char *ttf)
    test_indexed_range();
    if (is_opengl)
       test_gl_user_attr_off();
-   else
+   else {
       test_d3d_backup_skip();
+      test_d3d_lean(d3d9ex);
+   }
    test_idle_cpu();
    al_destroy_display(d);
 }
@@ -907,10 +1100,11 @@ int main(int argc, char **argv)
    test_blend(ALLEGRO_MEMORY_BITMAP, "memory bitmap (software blender)");
    test_monitors();
 
-   run_display_tests(ALLEGRO_DIRECT3D, "Direct3D", argv[2]);
+   run_display_tests(ALLEGRO_DIRECT3D, "Direct3D (plain 9: al_set_new_display_d3d9ex(false))", argv[2], false);
    run_display_tests(ALLEGRO_OPENGL, "OpenGL", argv[2]);
    test_gl_destroy_waits();
-   test_hdr(); /* last: it switches the process to Direct3D 9Ex */
+   run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 9Ex (the default)", argv[2], true); /* from here on the process is on 9Ex */
+   test_hdr();
 
    printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
    return failures ? 1 : 0;

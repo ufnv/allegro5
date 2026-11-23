@@ -289,11 +289,36 @@ extern "C" DWORD _al_d3d_icbm_managed_texture_usage(void)
    return icbm_d3d9ex ? D3DUSAGE_DYNAMIC : 0;
 }
 
+extern "C" bool _al_d3d_icbm_is_9ex(void)
+{
+   return icbm_d3d9ex;
+}
+
+/* Direct3D 9Ex for the displays made from now on (default), or plain
+ * Direct3D 9 ("legacy"). 9Ex keeps default-pool resources over a reset and
+ * loses no device, so no texture needs a copy in RAM (d3d_bmp_icbm.inc) and
+ * the buffers that were managed live on the GPU only. Takes effect for the
+ * first display; a process on 9Ex stays on it (icbm_d3d_refresh_object).
+ */
+static bool icbm_d3d9ex_wanted = true;
+
+void al_set_new_display_d3d9ex(bool on)
+{
+   icbm_d3d9ex_wanted = on;
+}
+
+/* Whether the Direct3D object is a 9Ex one: true once a display was made on it. */
+bool al_get_d3d9ex(void)
+{
+   return icbm_d3d9ex;
+}
+
 static bool d3d_init_display();
 
 /* Called before a display is created: decide the HDR mode (ALLEGRO_HDR_AUTO:
- * only if Windows HDR is on for any monitor) and switch to
- * IDirect3D9Ex for it if nothing uses the plain IDirect3D9 object yet.
+ * only if Windows HDR is on for any monitor) and switch to IDirect3D9Ex, for
+ * HDR or because 9Ex is wanted (al_set_new_display_d3d9ex), if nothing uses
+ * the plain IDirect3D9 object yet.
  */
 static void icbm_hdr_prepare_d3d(void)
 {
@@ -302,7 +327,7 @@ static void icbm_hdr_prepare_d3d(void)
    IDirect3D9Ex *ex = NULL;
 
    icbm_hdr_create_mode = icbm_hdr_new_mode;
-   if (icbm_hdr_create_mode == ALLEGRO_HDR_OFF)
+   if (icbm_hdr_create_mode == ALLEGRO_HDR_OFF && !icbm_d3d9ex_wanted)
       return;
    if (!_al_d3d && !d3d_init_display()) {
       icbm_hdr_create_mode = ALLEGRO_HDR_OFF;
@@ -313,27 +338,54 @@ static void icbm_hdr_prepare_d3d(void)
       bool any = icbm_hdr_any_monitor_hdr();
       icbm_hdr_create_mode = any ? ALLEGRO_HDR_SCRGB : ALLEGRO_HDR_OFF;
       ALLEGRO_INFO("HDR auto: Windows HDR is %s for any monitor\n", any ? "on" : "off");
-      if (icbm_hdr_create_mode == ALLEGRO_HDR_OFF)
-         return;
    }
+   if (icbm_hdr_create_mode == ALLEGRO_HDR_OFF && !icbm_d3d9ex_wanted)
+      return;
 
    if (icbm_d3d9ex)
       return;
    if (system->displays._size > 0) {
-      ALLEGRO_WARN("HDR: a display already exists, cannot switch to Direct3D 9Ex\n");
+      ALLEGRO_WARN("a display already exists, cannot switch to Direct3D 9Ex\n");
       return;
    }
 
    create_ex = (ICBM_DIRECT3D_CREATE9EX)GetProcAddress(_al_d3d_module, "Direct3DCreate9Ex");
    if (!create_ex || create_ex(D3D_SDK_VERSION, &ex) != D3D_OK || !ex) {
-      ALLEGRO_WARN("HDR: Direct3DCreate9Ex failed\n");
+      ALLEGRO_WARN("Direct3DCreate9Ex failed: plain Direct3D 9\n");
       return;
    }
 
    _al_d3d->Release();
    _al_d3d = ex;
    icbm_d3d9ex = true;
-   ALLEGRO_INFO("HDR: using Direct3D 9Ex\n");
+   ALLEGRO_INFO("using Direct3D 9Ex (%s)\n", icbm_hdr_create_mode != ALLEGRO_HDR_OFF ? "HDR" : "default");
+}
+
+/* The first display could not be made on 9Ex (a driver that refuses it):
+ * plain Direct3D 9 for it and every later one, HDR off. False if there is
+ * nothing to fall back from.
+ */
+static bool icbm_d3d9ex_fall_back(void)
+{
+   ALLEGRO_SYSTEM *system = al_get_system_driver();
+   DIRECT3DCREATE9PROC create;
+   LPDIRECT3D9 plain;
+
+   if (!icbm_d3d9ex || !_al_d3d || system->displays._size > 0)
+      return false;
+   create = (DIRECT3DCREATE9PROC)GetProcAddress(_al_d3d_module, "Direct3DCreate9");
+   plain = create ? create(D3D9b_SDK_VERSION) : NULL;
+   if (!plain)
+      return false;
+
+   _al_d3d->Release();
+   _al_d3d = plain;
+   icbm_d3d9ex = false;
+   icbm_d3d9ex_wanted = false;
+   icbm_hdr_new_mode = ALLEGRO_HDR_OFF;
+   icbm_hdr_create_mode = ALLEGRO_HDR_OFF;
+   ALLEGRO_WARN("no display on Direct3D 9Ex: plain Direct3D 9\n");
+   return true;
 }
 
 /* A display made again after all displays were destroyed gets a new

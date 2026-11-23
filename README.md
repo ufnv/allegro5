@@ -83,6 +83,7 @@ code, so they can use its `static` helpers and need no CMake changes.
 | 18 | Direct3D: the flip's backup of dirty bitmaps returns before the lost-device mutex for a bitmap that is not dirty. `al_backup_dirty_bitmaps` calls it for every bitmap of the display at each flip (~800 in ICBM), and only the dirty preserved ones are read back; the mutex for each of the others was half of the loop's cost (profile on SAVE910). Same result | every Direct3D flip | – | `src/win/d3d_bmp.cpp` |
 | 19 | OpenGL without vertex array objects: the bitmap vertex cache (`ogl_flush_vertex_cache`) uses a VAO only when `glGenVertexArrays` and `glBindVertexArray` exist, client-side attribute arrays otherwise. With the programmable pipeline and no `ALLEGRO_OPENGL_3_0`, WGL makes a plain `wglCreateContext` context; under Wine/CrossOver on macOS that is the legacy GL 2.1 one, without VAOs, and the first text draw called through a NULL pointer (1.2.0 beta 1 player crash). Windows drivers give a compatibility context with VAOs: same result there | every OpenGL draw of bitmaps and text (`Config::ForceOpenGL`) | – | `src/opengl/ogl_draw.c` |
 | 20 | Direct3D: a failed `D3DXCreateEffect` without an error buffer no longer crashes. D3DX gives none when it cannot load its compiler (`d3dcompiler_NN.dll` missing, 32-bit or damaged: a player's new PC returned HRESULT 0x800700C1, and `hlsl_attach_shader_source` read the NULL buffer at display creation). The shader now fails with a message and the HRESULT in the log, so `al_create_display` returns NULL and ICBM shows its DirectX runtime message | display creation (`Video::InitSplash`), every HLSL shader | – | `src/win/d3d_shader.cpp` |
+| 21 | Direct3D 9Ex by default and lean bitmaps. Upstream keeps two RAM copies of every video bitmap besides its texture, `bitmap->memory` and the `D3DPOOL_SYSTEMMEM` system texture (all locks go through it, a lost device's textures are filled again from it), and managed vertex/index buffers keep one more: ~3 GB in ICBM's big wars. `al_set_new_display_d3d9ex(bool)` (default true) switches the Direct3D object to 9Ex for the first display, HDR or not; if no display can be made on 9Ex, plain Direct3D 9 (and HDR off) for good. `al_get_d3d9ex()` tells which. A **lean** bitmap (9Ex: every uncompressed one; plain D3D9: `ALLEGRO_NO_PRESERVE_TEXTURE` ones, never refilled anyway) has no `bitmap->memory` and a system texture only while locked: made at the lock (filled from the texture by `GetRenderTargetData` unless the lock writes all of it, since a new system texture uploads as a whole), let go at the unlock after the bitmap's first lock, kept from the second (glyph sheets, atlases updated every frame). Its texture is cleared when made (as upstream's upload of a zeroed system texture left it), the flip backs it up no more, and an exclusive-fullscreen resize leaves it cleared. On 9Ex a reset releases and refills no texture (9Ex keeps the default pool). Stream and dynamic buffers on 9Ex are `D3DUSAGE_DYNAMIC`, and a write-only lock of a whole one `D3DLOCK_DISCARD`s it (a default-pool buffer the GPU still reads made the lock wait) | `graph/VIDEO.CPP` (`RequestHDR`: `Renderer direct3d9` = `al_set_new_display_d3d9ex(false)`; the Fatal.txt line "Display created with Direct3D 9Ex renderer"); every texture and stream/dynamic buffer | `src/win/d3d_bmp_icbm.inc` | `allegro_direct3d.h`, `aintern_direct3d.h`, `d3d_bmp.cpp`, `d3d_disp.cpp`, `d3d_hdr_icbm.inc`, `d3d_disp_icbm.inc` |
 
 Conflict hints: topic 4 (`ttf.c`) is the usual one. Take upstream's new code,
 then turn every 2 px border literal into `BORDER_SIZE` (`+ 2` → `+ BORDER_SIZE`,
@@ -163,6 +164,11 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
 
 ## Notes for ICBM
 
+- Direct3D 9Ex is the default (topic 21). `Renderer direct3d9` in ICBM.CFG
+  ("Legacy Direct3D 9" in ICBM_CFG.exe) keeps plain Direct3D 9: its preserved
+  bitmaps keep both RAM copies, and it has no HDR. A lean bitmap's pixels are
+  not kept over a lost plain-D3D9 device (as before for not-preserved ones), and
+  the game's `ReleaseAllVideoMemoryPossible` reloads them anyway.
 - macOS: `graph/stub.c` defines `ALLEGRO_PRIMITIVE_STD_Z`. Remove it once
   the Mac build links a patched Allegro (topic 6), or the link fails with a
   duplicate symbol.
@@ -246,8 +252,20 @@ The display checks then run twice, on a **Direct3D** display and on an
 Then 20 OpenGL displays made and destroyed (topic 16): each window thread
 must have ended when `al_destroy_display` returns.
 
-Last, an HDR Direct3D display (topic 11; it switches the process to Direct3D
-9Ex, so it runs after the others). It repeats MIN/MAX, `_TS` buffers and
+The Direct3D display checks run first on plain Direct3D 9
+(`al_set_new_display_d3d9ex(false)`) and, after the OpenGL ones, again on
+Direct3D 9Ex (the default; from there on the process stays on 9Ex). Each also
+checks lean bitmaps (topic 21): no memory copy and no system texture, a new
+bitmap reading (0,0,0,0), a full write, a partial write keeping the rest, a
+GPU-drawn bitmap read back, the system texture let go after the first lock and
+kept from the second, a preserved bitmap after a flip and after a reset
+(resize; on 9Ex a lean one keeps its pixels too), the private bytes of 32
+lean 1024x1024 bitmaps (at most their textures, which an integrated GPU counts;
+on plain Direct3D 9 the same preserved ones cost at least 128 MB more), and a
+dynamic vertex buffer rewritten whole three frames running and then in part.
+
+Last, an HDR Direct3D display (topic 11; it needs Direct3D 9Ex, so it runs
+after the others). It repeats MIN/MAX, `_TS` buffers and
 shaders on the 9Ex device, creates and locks a DXT5 bitmap, and, when Windows
 HDR is on for the monitor, checks the FP16 backbuffer, additive blending and
 colours above 1 (vertex colours, COLOR0 and TEXCOORD1 uniforms) reaching it,
