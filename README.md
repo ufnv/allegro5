@@ -273,7 +273,10 @@ target rotation on flip, 60 presented frames, an idle present, switching the
 output to SDR and back (`al_set_display_hdr_enabled`, with the screen pixel
 the window shows in each state), level overrides surviving that, a resize, and that
 `ALLEGRO_HDR_AUTO` picks scRGB. With Windows HDR off those checks are skipped
-with an `info` line. Run it with the desktop unlocked: on the lock screen
+with an `info` line (the forced HDR path then outputs SDR: no headroom, no level
+override shown) and `ALLEGRO_HDR_AUTO` must give no HDR. On SMALL-TESTER (Arc
+B390, Windows HDR off) the three screen-pixel checks of the forced HDR path read
+near black (0..12; not a regression: the same with topic 21 only). Run it with the desktop unlocked: on the lock screen
 plain Direct3D 9 devices cannot be created and screen pixels cannot be read.
 `set ICBM_SELFTEST_HDR_ONLY=1`
 runs only this part.

@@ -553,10 +553,15 @@ static void test_hdr(void)
    float white, peak;
    al_get_display_hdr_levels(d, &white, &peak);
    CHECK(white > 0 && peak >= white, "levels: SDR white %.0f nits, peak %.0f nits", white, peak);
+   /* Windows HDR off for the monitor: the forced HDR path outputs SDR, no headroom, no override shown */
+   bool windows_hdr = peak > white;
+   if (!windows_hdr)
+      printf("  info Windows HDR off for this monitor: the HDR path outputs SDR; the checks of Windows HDR on are skipped\n");
    al_set_display_hdr_levels(d, 0, 1000);
    float white2, peak2;
    al_get_display_hdr_levels(d, &white2, &peak2);
-   CHECK(white2 == white && peak2 == 1000, "levels can be overridden (peak %.0f)", peak2);
+   if (windows_hdr)
+      CHECK(white2 == white && peak2 == 1000, "levels can be overridden (peak %.0f)", peak2);
 
    al_set_target_backbuffer(d);
    int w, h; D3DFORMAT f;
@@ -646,7 +651,8 @@ static void test_hdr(void)
    screen_pixel(d, &px_r, &px_g, &px_b);
    CHECK(px_b > 150 && px_r < 100 && px_g < 100, "HDR output again: the window shows the frame (screen pixel %d,%d,%d)", px_r, px_g, px_b);
    al_get_display_hdr_levels(d, &white2, &peak2);
-   CHECK(peak2 == 1000 && white2 == white, "level override kept through SDR output (SDR white %.0f, peak %.0f)", white2, peak2);
+   if (windows_hdr)
+      CHECK(peak2 == 1000 && white2 == white, "level override kept through SDR output (SDR white %.0f, peak %.0f)", white2, peak2);
 
    CHECK(al_resize_display(d, 400, 300), "display resized");
    al_set_target_backbuffer(d);
@@ -661,15 +667,17 @@ static void test_hdr(void)
    al_destroy_display(d);
    CHECK(true, "HDR display destroyed");
 
-   /* ALLEGRO_HDR_AUTO: HDR because Windows HDR is on for a monitor (the
-    * test above got this far). Without it on any monitor, auto leaves plain
-    * Direct3D 9; that needs a desktop without HDR to check.
+   /* ALLEGRO_HDR_AUTO: HDR if Windows HDR is on for a monitor; without it,
+    * no HDR.
     */
    al_set_new_display_hdr(ALLEGRO_HDR_AUTO);
    al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED | ALLEGRO_PROGRAMMABLE_PIPELINE);
    d = al_create_display(320, 200);
    al_set_new_display_hdr(ALLEGRO_HDR_OFF);
-   CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB, "ALLEGRO_HDR_AUTO on a monitor with Windows HDR on: scRGB");
+   if (windows_hdr)
+      CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB, "ALLEGRO_HDR_AUTO on a monitor with Windows HDR on: scRGB");
+   else
+      CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_OFF, "ALLEGRO_HDR_AUTO with Windows HDR off: no HDR");
    if (d) {
       hdr_show(d, al_map_rgb(255, 0, 0));
       al_destroy_display(d);
