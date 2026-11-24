@@ -60,6 +60,11 @@ ALLEGRO_SHADER *al_create_shader(ALLEGRO_SHADER_PLATFORM platform)
    ALLEGRO_SHADER *shader = NULL;
 
    platform = resolve_platform(al_get_current_display(), platform);
+#ifdef ALLEGRO_CFG_SHADER_HLSL
+   shader = _al_icbm_d3d11_create_shader(platform); /* ICBM: a Direct3D 11 display's shader */
+   if (shader)
+      platform = (ALLEGRO_SHADER_PLATFORM)-1; /* ICBM: past the switch */
+#endif
 
    switch (platform) {
 #ifdef ALLEGRO_CFG_SHADER_GLSL

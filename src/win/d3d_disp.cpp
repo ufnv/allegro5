@@ -2671,6 +2671,7 @@ static bool d3d_wait_for_vsync(ALLEGRO_DISPLAY *display)
 LPDIRECT3DDEVICE9 al_get_d3d_device(ALLEGRO_DISPLAY *display)
 {
    ALLEGRO_DISPLAY_D3D *d3d_display = (ALLEGRO_DISPLAY_D3D *)display;
+   if (!display || display->vt != vt) return NULL; /* ICBM: a Direct3D 11 display */
    return d3d_display->device;
 }
 
@@ -2678,6 +2679,7 @@ LPDIRECT3DDEVICE9 al_get_d3d_device(ALLEGRO_DISPLAY *display)
  */
 LPDIRECT3DTEXTURE9 al_get_d3d_system_texture(ALLEGRO_BITMAP *bitmap)
 {
+   if (al_get_display_d3d11(_al_get_bitmap_display(bitmap))) return NULL; /* ICBM */
    ALLEGRO_BITMAP_EXTRA_D3D *e = get_extra(bitmap);
    return e->system_texture;
 }
@@ -2686,6 +2688,7 @@ LPDIRECT3DTEXTURE9 al_get_d3d_system_texture(ALLEGRO_BITMAP *bitmap)
  */
 LPDIRECT3DTEXTURE9 al_get_d3d_video_texture(ALLEGRO_BITMAP *bitmap)
 {
+   if (al_get_display_d3d11(_al_get_bitmap_display(bitmap))) return NULL; /* ICBM */
    ALLEGRO_BITMAP_EXTRA_D3D *e = get_extra(bitmap);
    return e->video_texture;
 }
@@ -2706,6 +2709,7 @@ void al_get_d3d_texture_position(ALLEGRO_BITMAP *bitmap, int *u, int *v)
  */
 bool al_is_d3d_device_lost(ALLEGRO_DISPLAY *display)
 {
+   if (!display || display->vt != vt) return false; /* ICBM: a Direct3D 11 display */
    return ((ALLEGRO_DISPLAY_D3D *)display)->device_lost;
 }
 

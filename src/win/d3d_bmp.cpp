@@ -110,7 +110,8 @@ bool al_get_d3d_texture_size(ALLEGRO_BITMAP *bitmap, int *width, int *height)
    ASSERT(height);
 
    if (!(bitmap_flags & _ALLEGRO_INTERNAL_OPENGL) &&
-         !(bitmap_flags & ALLEGRO_MEMORY_BITMAP)) {
+         !(bitmap_flags & ALLEGRO_MEMORY_BITMAP) &&
+         !al_get_display_d3d11(_al_get_bitmap_display(bitmap))) { /* ICBM */
       ALLEGRO_BITMAP_EXTRA_D3D *d3d_bmp = get_extra(bitmap);
       *width = d3d_bmp->texture_w;
       *height = d3d_bmp->texture_h;

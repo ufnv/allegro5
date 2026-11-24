@@ -279,7 +279,7 @@ static ALLEGRO_DISPLAY_INTERFACE *win_get_display_driver(void)
 #ifdef ALLEGRO_CFG_D3D
    if (flags & ALLEGRO_DIRECT3D_INTERNAL) {
       al_lock_mutex(win_mutex);
-      ALLEGRO_DISPLAY_INTERFACE* iface = _al_display_d3d_driver();
+      ALLEGRO_DISPLAY_INTERFACE* iface = _al_icbm_d3d11_wanted() ? _al_display_d3d11_driver() : _al_display_d3d_driver(); /* ICBM: Direct3D 11 (src/win/d3d11_disp_icbm.cpp) */
       al_unlock_mutex(win_mutex);
       if (iface == NULL)
          ALLEGRO_WARN("Direct3D graphics driver not available.\n");
@@ -299,6 +299,13 @@ static ALLEGRO_DISPLAY_INTERFACE *win_get_display_driver(void)
    s = al_get_config_value(sys_cfg, "graphics", "driver");
    if (s) {
       ALLEGRO_DEBUG("Configuration value graphics.driver = %s\n", s);
+      if (0 == _al_stricmp(s, "D3D11")) { /* ICBM */
+#ifdef ALLEGRO_CFG_D3D
+         al_set_new_display_d3d11(true); /* ICBM */
+         al_set_new_display_flags(flags | ALLEGRO_DIRECT3D_INTERNAL); /* ICBM */
+         return _al_display_d3d11_driver(); /* ICBM */
+#endif
+      } /* ICBM */
       if (0 == _al_stricmp(s, "DIRECT3D") || 0 == _al_stricmp(s, "D3D")) {
 #ifdef ALLEGRO_CFG_D3D
          al_lock_mutex(win_mutex);
@@ -326,7 +333,7 @@ static ALLEGRO_DISPLAY_INTERFACE *win_get_display_driver(void)
 #ifdef ALLEGRO_CFG_D3D
    {
       al_lock_mutex(win_mutex);
-      ALLEGRO_DISPLAY_INTERFACE* iface = _al_display_d3d_driver();
+      ALLEGRO_DISPLAY_INTERFACE* iface = _al_icbm_d3d11_wanted() ? _al_display_d3d11_driver() : _al_display_d3d_driver(); /* ICBM */
       al_unlock_mutex(win_mutex);
       if (iface != NULL) {
          al_set_new_display_flags(flags | ALLEGRO_DIRECT3D_INTERNAL);

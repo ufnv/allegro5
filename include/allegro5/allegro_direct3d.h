@@ -48,6 +48,12 @@ AL_FUNC(void, al_set_display_hdr_levels, (ALLEGRO_DISPLAY *display, float sdr_wh
 /* ICBM: Direct3D 9Ex unless switched off (src/win/d3d_hdr_icbm.inc); lean bitmaps without RAM copies (src/win/d3d_bmp_icbm.inc) */
 AL_FUNC(void, al_set_new_display_d3d9ex, (bool on));
 AL_FUNC(bool, al_get_d3d9ex, (void));
+/* ICBM: Direct3D 11 display driver, experimental (src/win/d3d11_*_icbm.cpp): with ALLEGRO_DIRECT3D */
+AL_FUNC(void, al_set_new_display_d3d11, (bool on));
+AL_FUNC(bool, al_get_display_d3d11, (ALLEGRO_DISPLAY *display));
+AL_FUNC(void *, al_get_d3d11_device, (ALLEGRO_DISPLAY *display));   /* ID3D11Device * */
+AL_FUNC(void *, al_get_d3d11_context, (ALLEGRO_DISPLAY *display));  /* ID3D11DeviceContext * */
+AL_FUNC(void *, al_get_d3d11_texture, (ALLEGRO_BITMAP *bitmap));    /* ID3D11Texture2D * */
 AL_FUNC(LPDIRECT3DTEXTURE9, al_get_d3d_system_texture, (ALLEGRO_BITMAP *));
 AL_FUNC(LPDIRECT3DTEXTURE9, al_get_d3d_video_texture,  (ALLEGRO_BITMAP *));
 AL_FUNC(bool,               al_have_d3d_non_pow2_texture_support,   (void));

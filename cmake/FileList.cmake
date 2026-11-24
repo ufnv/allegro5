@@ -87,6 +87,9 @@ set(ALLEGRO_SRC_D3D_FILES
     src/win/d3d_render_state.cpp
     src/win/d3d_shader.cpp
     src/win/d3d_d3dx9.cpp
+    src/win/d3d11_disp_icbm.cpp
+    src/win/d3d11_bmp_icbm.cpp
+    src/win/d3d11_shader_icbm.cpp
     )
 
 set(ALLEGRO_SRC_OPENGL_FILES

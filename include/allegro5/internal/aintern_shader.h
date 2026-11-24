@@ -61,6 +61,7 @@ void _al_set_shader_glsl(ALLEGRO_DISPLAY *display, ALLEGRO_SHADER *shader);
 
 #ifdef ALLEGRO_CFG_SHADER_HLSL
 ALLEGRO_SHADER *_al_create_shader_hlsl(ALLEGRO_SHADER_PLATFORM platform, int shader_model);
+ALLEGRO_SHADER *_al_icbm_d3d11_create_shader(ALLEGRO_SHADER_PLATFORM platform); /* ICBM: src/win/d3d11_shader_icbm.cpp; NULL unless the display is Direct3D 11 */
 void _al_set_shader_hlsl(ALLEGRO_DISPLAY *display, ALLEGRO_SHADER *shader);
 #endif
 
