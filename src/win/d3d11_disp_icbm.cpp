@@ -341,10 +341,14 @@ static D3D11_TEXTURE_ADDRESS_MODE address_mode(ALLEGRO_BITMAP_WRAP w, bool prim)
 
 static bool drawing_prims = false;
 
-ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bmp)
+/* The bitmap's filtering and wrapping, with what the shader's sampler_state
+ * names instead (ov, may be NULL). */
+ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bmp,
+   const ICBM_D3D11_SAMPLER_INFO *ov)
 {
    std::vector<ICBM_D3D11_SAMPLER_KEY> &v = *d->samplers;
    int filter = 0, wu = D3D11_TEXTURE_ADDRESS_CLAMP, wv = D3D11_TEXTURE_ADDRESS_CLAMP;
+   int no_mips = 0;
    ICBM_D3D11_SAMPLER_KEY k;
    D3D11_SAMPLER_DESC sd;
    size_t i;
@@ -359,8 +363,18 @@ ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITM
       wu = address_mode(u, drawing_prims);
       wv = address_mode(w, drawing_prims);
    }
+   if (ov) {
+      if (ov->address_u >= 0) wu = ov->address_u;
+      if (ov->address_v >= 0) wv = ov->address_v;
+      if (ov->min >= 0) filter = (filter & ~0x10) | (ov->min ? 0x10 : 0);
+      if (ov->mag >= 0) filter = (filter & ~0x04) | (ov->mag ? 0x04 : 0);
+      if (ov->mip >= 0) {
+         filter = (filter & ~0x01) | (ov->mip == 1 ? 0x01 : 0);
+         no_mips = ov->mip == 2;
+      }
+   }
    for (i = 0; i < v.size(); i++) {
-      if (v[i].filter == filter && v[i].wrap_u == wu && v[i].wrap_v == wv)
+      if (v[i].filter == filter && v[i].wrap_u == wu && v[i].wrap_v == wv && v[i].no_mips == no_mips)
          return v[i].state;
    }
    memset(&sd, 0, sizeof(sd));
@@ -371,8 +385,8 @@ ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITM
    sd.MaxAnisotropy = 1;
    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
    sd.MinLOD = 0;
-   sd.MaxLOD = D3D11_FLOAT32_MAX;
-   k.filter = filter; k.wrap_u = wu; k.wrap_v = wv; k.state = NULL;
+   sd.MaxLOD = no_mips ? 0.0f : D3D11_FLOAT32_MAX;  /* D3D9 MipFilter NONE: the top level only */
+   k.filter = filter; k.wrap_u = wu; k.wrap_v = wv; k.no_mips = no_mips; k.state = NULL;
    d->dev->CreateSamplerState(&sd, &k.state);
    v.push_back(k);
    return k.state;
@@ -1336,6 +1350,7 @@ static void release_device(ALLEGRO_DISPLAY_D3D11 *d)
       d->samplers = NULL;
    }
    _al_d3d11_hdr_destroy(d);
+   if (d->alpha_cb) { d->alpha_cb->Release(); d->alpha_cb = NULL; }
    if (d->rasterizer) { d->rasterizer->Release(); d->rasterizer = NULL; }
    if (d->vb_ring) { d->vb_ring->Release(); d->vb_ring = NULL; }
    if (d->ib_ring) { d->ib_ring->Release(); d->ib_ring = NULL; }
@@ -1375,6 +1390,14 @@ static bool create_resources(ALLEGRO_DISPLAY_D3D11 *d)
    init.SysMemSlicePitch = 0;
    if (FAILED(d->dev->CreateBuffer(&bd, &init, &d->zero_vb)))
       return false;
+
+   memset(&bd, 0, sizeof(bd));
+   bd.ByteWidth = 16;
+   bd.Usage = D3D11_USAGE_DEFAULT;
+   bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+   if (FAILED(d->dev->CreateBuffer(&bd, NULL, &d->alpha_cb)))
+      return false;
+   d->alpha_cb_data[0] = -1.0f; /* uploaded at the first use */
 
    d->backbuffer = _al_d3d11_create_backbuffer(d);
    if (!d->backbuffer || !_al_d3d11_backbuffer_attach(d))

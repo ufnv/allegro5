@@ -104,6 +104,17 @@ struct ICBM_D3D11_RES
    UINT slot;
 };
 
+/* A D3D9 effects sampler: "sampler2D s = sampler_state { Texture = <t>;
+ * AddressU = Wrap; MinFilter = LINEAR; ... }". The states it names win over
+ * the bitmap's, as the effect's BeginPass set them after Allegro's. -1: not
+ * named. */
+struct ICBM_D3D11_SAMPLER_INFO
+{
+   std::string sampler, texture;
+   int address_u, address_v;   /* D3D11_TEXTURE_ADDRESS_MODE */
+   int min, mag, mip;          /* 0 point, 1 linear; mip 2 = none */
+};
+
 struct ICBM_D3D11_LAYOUT
 {
    const ALLEGRO_VERTEX_DECL *decl;
@@ -122,8 +133,14 @@ typedef struct ALLEGRO_SHADER_D3D11
    std::vector<ICBM_D3D11_CBUF> *cbufs[2];
    std::vector<ICBM_D3D11_VAR> *vars;
    std::vector<ICBM_D3D11_RES> *res;
-   /* D3D9 effects syntax: sampler_state { texture = <tex>; } maps tex -> sampler */
-   std::vector<std::pair<std::string, std::string> > *tex_alias;
+   /* D3D9 effects syntax: the sampler_state blocks */
+   std::vector<ICBM_D3D11_SAMPLER_INFO> *samplers;
+   int smp_info[2][ICBM_D3D11_MAX_TEX];  /* index into samplers per stage and slot, -1 none */
+   /* the alpha test (d3d11_shader_icbm.cpp): the pixel stage again, ps_main
+    * wrapped to discard what fails the test; made at its first use */
+   std::string *ps_src;
+   ID3D11PixelShader *ps_alpha;
+   int ps_alpha_state;   /* 0 not tried, 1 made, -1 cannot be made */
    std::vector<ICBM_D3D11_LAYOUT> *layouts;
    /* Textures set with al_set_shader_sampler, by stage and slot. */
    ALLEGRO_BITMAP *user_tex[2][ICBM_D3D11_MAX_TEX];
@@ -157,7 +174,7 @@ struct ICBM_D3D11_DEPTH_KEY
 
 struct ICBM_D3D11_SAMPLER_KEY
 {
-   int filter, wrap_u, wrap_v;
+   int filter, wrap_u, wrap_v, no_mips;
    ID3D11SamplerState *state;
 };
 
@@ -227,12 +244,17 @@ typedef struct ALLEGRO_DISPLAY_D3D11
    ID3D11VertexShader *hdr_vs;
    ID3D11PixelShader *hdr_ps;
    ID3D11Buffer *hdr_cb;
+
+   /* the alpha test's function and reference for the pixel stage (b13) */
+   ID3D11Buffer *alpha_cb;
+   float alpha_cb_data[4];
 } ALLEGRO_DISPLAY_D3D11;
 
 /* d3d11_disp_icbm.cpp */
 ALLEGRO_DISPLAY_D3D11 *_al_d3d11_display_of(ALLEGRO_BITMAP *bitmap);
 void _al_d3d11_flush(ALLEGRO_DISPLAY_D3D11 *d);
-ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bmp);
+ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bmp,
+   const ICBM_D3D11_SAMPLER_INFO *ov);
 void _al_d3d11_apply_scissor(ALLEGRO_DISPLAY_D3D11 *d);
 bool _al_d3d11_is_d3d11_display(ALLEGRO_DISPLAY *display);
 
