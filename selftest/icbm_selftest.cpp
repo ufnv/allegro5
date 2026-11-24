@@ -1485,6 +1485,148 @@ static void test_d3d11(void)
    }
    if (sh) al_destroy_shader(sh);
 
+   /* sampler_state values win over the bitmap's wrap and filter, as the
+    * effect's BeginPass set them after Allegro's sampler states (Direct3D 9) */
+   {
+      static const char *ps_fmt =
+         "texture al_tex;\n"
+         "sampler2D s = sampler_state { texture = <al_tex>; AddressU = %s; AddressV = Clamp; %s };\n"
+         "float4 ps_main(VS_OUTPUT Input) : COLOR0 { return Input.Color * tex2D(s, Input.TexCoord); }\n";
+      char ps_wrap[512], ps_clamp[512], ps_point[512];
+      snprintf(ps_wrap, sizeof ps_wrap, ps_fmt, "Wrap", "");
+      snprintf(ps_clamp, sizeof ps_clamp, ps_fmt, "CLAMP", "");
+      snprintf(ps_point, sizeof ps_point, ps_fmt, "Clamp", "MinFilter = POINT; MagFilter = POINT; MipFilter = NONE;");
+      const char *srcs[3] = { ps_wrap, ps_clamp, ps_point };
+      ALLEGRO_SHADER *shs[3] = { NULL, NULL, NULL };
+      bool built = true;
+      for (int i = 0; i < 3; i++) {
+         shs[i] = al_create_shader(ALLEGRO_SHADER_HLSL);
+         built = built && shs[i] &&
+            al_attach_shader_source(shs[i], ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+            al_attach_shader_source(shs[i], ALLEGRO_PIXEL_SHADER, srcs[i]) && al_build_shader(shs[i]);
+      }
+      CHECK(built, "sampler_state test shaders build");
+      /* red left half, green right half; clamped and linear by its flags */
+      al_set_new_bitmap_wrap(ALLEGRO_BITMAP_WRAP_CLAMP, ALLEGRO_BITMAP_WRAP_CLAMP);
+      al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
+      ALLEGRO_BITMAP *cl = al_create_bitmap(8, 8);
+      al_set_new_bitmap_wrap(ALLEGRO_BITMAP_WRAP_REPEAT, ALLEGRO_BITMAP_WRAP_REPEAT);
+      ALLEGRO_BITMAP *rp = al_create_bitmap(8, 8);
+      al_set_new_bitmap_wrap(ALLEGRO_BITMAP_WRAP_DEFAULT, ALLEGRO_BITMAP_WRAP_DEFAULT);
+      al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+      ALLEGRO_BITMAP *both[2] = { cl, rp };
+      for (int i = 0; i < 2; i++) {
+         al_set_target_bitmap(both[i]);
+         al_clear_to_color(al_map_rgb(255, 0, 0));
+         al_draw_filled_rectangle(4, 0, 8, 8, al_map_rgb(0, 255, 0));
+      }
+      al_set_target_backbuffer(d);
+      /* 32 pixels wide, texture u 0..16 texels: the right half is past the edge */
+      ALLEGRO_VERTEX qv[4];
+      memset(qv, 0, sizeof qv);
+      const float px4[4] = { 10, 42, 42, 10 }, py4[4] = { 10, 10, 18, 18 }, pu[4] = { 0, 16, 16, 0 }, pv[4] = { 0, 0, 8, 8 };
+      for (int i = 0; i < 4; i++) {
+         qv[i].x = px4[i]; qv[i].y = py4[i]; qv[i].u = pu[i]; qv[i].v = pv[i];
+         qv[i].color = al_map_rgb(255, 255, 255);
+      }
+      if (built) {
+         /* texel 10.25 (screen 30): Wrap -> texel 2 (red), clamp -> the edge (green) */
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(shs[0]);
+         al_draw_prim(qv, NULL, cl, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 30, 14, 255, 0, 0, "sampler_state AddressU = Wrap on a clamped bitmap");
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(shs[1]);
+         al_draw_prim(qv, NULL, rp, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 30, 14, 0, 255, 0, "sampler_state AddressU = CLAMP on a repeating bitmap");
+         /* 8 texels over 64 pixels, linear by the bitmap: next to the colour edge
+          * a blend, with MagFilter = POINT pure red */
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(shs[2]);
+         al_draw_scaled_bitmap(cl, 0, 0, 8, 8, 10, 30, 64, 64, 0);
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 10 + 30, 40, 255, 0, 0, "sampler_state MagFilter = POINT on a linear bitmap");
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_draw_scaled_bitmap(cl, 0, 0, 8, 8, 10, 30, 64, 64, 0);
+         int r_, g_, b_;
+         rgb_at(bb, 10 + 30, 40, &r_, &g_, &b_);
+         CHECK(g_ > 30, "the same without the shader blends (linear: %d,%d,%d)", r_, g_, b_);
+      }
+      for (int i = 0; i < 3; i++)
+         if (shs[i]) al_destroy_shader(shs[i]);
+      al_destroy_bitmap(cl);
+      al_destroy_bitmap(rp);
+   }
+
+   /* the alpha test (Direct3D 11 has none: a wrapped pixel shader) */
+   {
+      al_set_target_backbuffer(d);
+      al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_ZERO);
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_set_render_state(ALLEGRO_ALPHA_TEST, 1);
+      al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_GREATER);
+      al_set_render_state(ALLEGRO_ALPHA_TEST_VALUE, 128);
+      al_draw_filled_rectangle(10, 10, 20, 20, al_map_rgba(255, 0, 0, 100));
+      al_draw_filled_rectangle(30, 10, 40, 20, al_map_rgba(0, 255, 0, 200));
+      al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_EQUAL);
+      al_draw_filled_rectangle(50, 10, 60, 20, al_map_rgba(0, 0, 255, 128));
+      al_draw_filled_rectangle(70, 10, 80, 20, al_map_rgba(0, 0, 255, 129));
+      RGB_CHECK(bb, 15, 15, 0, 0, 0, "alpha test GREATER 128: alpha 100 discarded");
+      RGB_CHECK(bb, 35, 15, 0, 255, 0, "alpha test GREATER 128: alpha 200 drawn");
+      RGB_CHECK(bb, 55, 15, 0, 0, 255, "alpha test EQUAL 128: alpha 128 drawn");
+      RGB_CHECK(bb, 75, 15, 0, 0, 0, "alpha test EQUAL 128: alpha 129 discarded");
+      /* through a user shader too */
+      ALLEGRO_SHADER *ash = al_create_shader(ALLEGRO_SHADER_HLSL);
+      bool aok = ash &&
+         al_attach_shader_source(ash, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+         al_attach_shader_source(ash, ALLEGRO_PIXEL_SHADER,
+            "float k;\nfloat4 ps_main(VS_OUTPUT Input) : COLOR0 { return float4(Input.Color.rgb, Input.Color.a * k); }\n") &&
+         al_build_shader(ash);
+      CHECK(aok, "alpha test: user shader builds");
+      if (aok) {
+         al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_GREATER);
+         al_use_shader(ash);
+         al_set_shader_float("k", 0.25f);
+         al_draw_filled_rectangle(10, 30, 20, 40, al_map_rgba(255, 255, 0, 255)); /* 64: discarded */
+         al_set_shader_float("k", 1.0f);
+         al_draw_filled_rectangle(30, 30, 40, 40, al_map_rgba(255, 255, 0, 255)); /* 255: drawn */
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 15, 35, 0, 0, 0, "alpha test through a user shader: discarded");
+         RGB_CHECK(bb, 35, 35, 255, 255, 0, "alpha test through a user shader: drawn (its uniform kept)");
+      }
+      if (ash) al_destroy_shader(ash);
+      /* a pixel shader returning a struct (flat_range_f's PS_OUTPUT) */
+      ALLEGRO_SHADER *ssh = al_create_shader(ALLEGRO_SHADER_HLSL);
+      bool sok = ssh &&
+         al_attach_shader_source(ssh, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+         al_attach_shader_source(ssh, ALLEGRO_PIXEL_SHADER,
+            "struct PS_OUTPUT { float4 Color : COLOR0; };\n"
+            "PS_OUTPUT ps_main(VS_OUTPUT Input) { PS_OUTPUT o; o.Color = Input.Color; return o; }\n") &&
+         al_build_shader(ssh);
+      CHECK(sok, "alpha test: struct-returning shader builds");
+      if (sok) {
+         al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_GREATER);
+         al_use_shader(ssh);
+         al_draw_filled_rectangle(50, 30, 60, 40, al_map_rgba(0, 255, 255, 50));
+         al_draw_filled_rectangle(70, 30, 80, 40, al_map_rgba(0, 255, 255, 250));
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 55, 35, 0, 0, 0, "alpha test through a PS_OUTPUT shader: discarded");
+         RGB_CHECK(bb, 75, 35, 0, 255, 255, "alpha test through a PS_OUTPUT shader: drawn");
+      }
+      if (ssh) al_destroy_shader(ssh);
+      al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_ALWAYS);
+      al_draw_filled_rectangle(10, 50, 20, 60, al_map_rgba(255, 0, 0, 10));
+      RGB_CHECK(bb, 15, 55, 255, 0, 0, "alpha test ALWAYS: drawn");
+      al_set_render_state(ALLEGRO_ALPHA_TEST, 0);
+      al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_GREATER);
+      al_draw_filled_rectangle(30, 50, 40, 60, al_map_rgba(0, 255, 0, 10));
+      RGB_CHECK(bb, 35, 55, 0, 255, 0, "alpha test off: drawn");
+      al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_ALWAYS);
+      al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_INVERSE_ALPHA);
+   }
+
    /* mipmaps: a 1-pixel checkerboard shrunk to 1/16 is grey */
    al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_MIPMAP | ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
    ALLEGRO_BITMAP *chk = al_create_bitmap(64, 64);

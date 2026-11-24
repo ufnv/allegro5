@@ -103,11 +103,13 @@ ALLEGRO_SHADER *_al_create_shader_d3d11(ALLEGRO_SHADER_PLATFORM platform)
    s->cbufs[1] = new std::vector<ICBM_D3D11_CBUF>();
    s->vars = new std::vector<ICBM_D3D11_VAR>();
    s->res = new std::vector<ICBM_D3D11_RES>();
-   s->tex_alias = new std::vector<std::pair<std::string, std::string> >();
+   s->samplers = new std::vector<ICBM_D3D11_SAMPLER_INFO>();
+   s->ps_src = new std::string();
    s->layouts = new std::vector<ICBM_D3D11_LAYOUT>();
    s->tex_slot[0] = s->tex_slot[1] = -1;
    s->max_slot[0] = s->max_slot[1] = -1;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
+   memset(s->smp_info, 0xFF, sizeof(s->smp_info));
    return (ALLEGRO_SHADER *)s;
 }
 
@@ -143,6 +145,8 @@ static void release_compiled(ALLEGRO_SHADER_D3D11 *s)
 
    if (s->vs) { s->vs->Release(); s->vs = NULL; }
    if (s->ps) { s->ps->Release(); s->ps = NULL; }
+   if (s->ps_alpha) { s->ps_alpha->Release(); s->ps_alpha = NULL; }
+   s->ps_alpha_state = 0;
    if (s->vs_code) { s->vs_code->Release(); s->vs_code = NULL; }
    for (st = 0; st < 2; st++) {
       for (i = 0; i < s->cbufs[st]->size(); i++) {
@@ -161,6 +165,7 @@ static void release_compiled(ALLEGRO_SHADER_D3D11 *s)
    s->tex_slot[0] = s->tex_slot[1] = -1;
    s->max_slot[0] = s->max_slot[1] = -1;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
+   memset(s->smp_info, 0xFF, sizeof(s->smp_info));
 }
 
 
@@ -170,17 +175,52 @@ static bool is_ident_char(char c)
 }
 
 
-/* D3D9 effects: "sampler2D s = sampler_state { texture = <al_tex>; ... };" */
-static void find_sampler_aliases(ALLEGRO_SHADER_D3D11 *s, const std::string &src)
+static std::string trim_lower(const std::string &t)
+{
+   size_t a = 0, b = t.size();
+   std::string r;
+   while (a < b && (isspace((unsigned char)t[a]) || t[a] == '<' || t[a] == '(')) a++;
+   while (b > a && (isspace((unsigned char)t[b - 1]) || t[b - 1] == '>' || t[b - 1] == ')')) b--;
+   for (; a < b; a++)
+      r += (char)tolower((unsigned char)t[a]);
+   return r;
+}
+
+
+static int address_value(const std::string &v)
+{
+   if (v == "wrap") return D3D11_TEXTURE_ADDRESS_WRAP;
+   if (v == "clamp") return D3D11_TEXTURE_ADDRESS_CLAMP;
+   if (v == "mirror") return D3D11_TEXTURE_ADDRESS_MIRROR;
+   if (v == "border") return D3D11_TEXTURE_ADDRESS_BORDER;
+   if (v == "mirroronce") return D3D11_TEXTURE_ADDRESS_MIRROR_ONCE;
+   return -1;
+}
+
+
+static int filter_value(const std::string &v)
+{
+   if (v == "none") return 2;
+   if (v == "point") return 0;
+   if (v == "linear" || v == "anisotropic" || v == "pyramidalquad" || v == "gaussianquad") return 1;
+   return -1;
+}
+
+
+/* D3D9 effects: "sampler2D s = sampler_state { Texture = <al_tex>;
+ * AddressU = Wrap; MinFilter = LINEAR; ... };" - the texture it reads (so
+ * al_set_shader_sampler("al_tex") reaches sampler s) and the states it sets. */
+static void find_samplers(ALLEGRO_SHADER_D3D11 *s, const std::string &src)
 {
    size_t pos = 0;
 
-   s->tex_alias->clear();
+   s->samplers->clear();
    while ((pos = src.find("sampler_state", pos)) != std::string::npos) {
       size_t p = pos;
       size_t open, close;
-      std::string sampler, tex;
+      ICBM_D3D11_SAMPLER_INFO info;
 
+      info.address_u = info.address_v = info.min = info.mag = info.mip = -1;
       /* back: '=' then the sampler's name */
       while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
       if (p > 0 && src[p - 1] == '=') {
@@ -189,35 +229,58 @@ static void find_sampler_aliases(ALLEGRO_SHADER_D3D11 *s, const std::string &src
          while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
          e = p;
          while (p > 0 && is_ident_char(src[p - 1])) p--;
-         sampler = src.substr(p, e - p);
+         info.sampler = src.substr(p, e - p);
       }
       open = src.find('{', pos);
       close = (open == std::string::npos) ? std::string::npos : src.find('}', open);
-      if (!sampler.empty() && close != std::string::npos) {
+      if (!info.sampler.empty() && close != std::string::npos) {
          std::string block = src.substr(open + 1, close - open - 1);
-         std::string lower = block;
-         size_t t;
-         for (t = 0; t < lower.size(); t++)
-            lower[t] = (char)tolower((unsigned char)lower[t]);
-         t = 0;
-         while ((t = lower.find("texture", t)) != std::string::npos) {
-            size_t q = t + 7;
-            if (t > 0 && is_ident_char(lower[t - 1])) { t = q; continue; }
-            while (q < block.size() && isspace((unsigned char)block[q])) q++;
-            if (q < block.size() && block[q] == '=') {
-               size_t b;
-               q++;
-               while (q < block.size() && (isspace((unsigned char)block[q]) || block[q] == '<' || block[q] == '(')) q++;
-               b = q;
-               while (q < block.size() && is_ident_char(block[q])) q++;
-               tex = block.substr(b, q - b);
-               break;
+         size_t st = 0;
+         /* drop // comments */
+         while ((st = block.find("//", st)) != std::string::npos) {
+            size_t nl = block.find('\n', st);
+            block.erase(st, nl == std::string::npos ? std::string::npos : nl - st);
+         }
+         st = 0;
+         while (st < block.size()) {
+            size_t semi = block.find(';', st);
+            std::string stmt = block.substr(st, semi == std::string::npos ? std::string::npos : semi - st);
+            size_t eq = stmt.find('=');
+            if (eq != std::string::npos) {
+               std::string key = trim_lower(stmt.substr(0, eq));
+               std::string raw = stmt.substr(eq + 1);
+               std::string val = trim_lower(raw);
+               if (key == "texture") {
+                  size_t q = 0, b0;
+                  while (q < raw.size() && !is_ident_char(raw[q])) q++;
+                  b0 = q;
+                  while (q < raw.size() && is_ident_char(raw[q])) q++;
+                  info.texture = raw.substr(b0, q - b0);
+               }
+               else {
+                  if (key == "addressu") info.address_u = address_value(val);
+                  if (key == "addressv") info.address_v = address_value(val);
+                  if (key == "minfilter") info.min = filter_value(val) == 2 ? 0 : filter_value(val);
+                  if (key == "magfilter") info.mag = filter_value(val) == 2 ? 0 : filter_value(val);
+                  if (key == "mipfilter") info.mip = filter_value(val);
+               }
             }
-            t = q;
+            if (semi == std::string::npos)
+               break;
+            st = semi + 1;
          }
       }
-      if (!sampler.empty() && !tex.empty())
-         s->tex_alias->push_back(std::make_pair(tex, sampler));
+      if (!info.sampler.empty()) {
+         /* the same sampler twice (vertex and pixel source joined): keep one */
+         bool dup = false;
+         size_t k;
+         for (k = 0; k < s->samplers->size(); k++) {
+            if ((*s->samplers)[k].sampler == info.sampler)
+               dup = true;
+         }
+         if (!dup)
+            s->samplers->push_back(info);
+      }
       pos += 13;
    }
 }
@@ -331,9 +394,9 @@ static int find_tex_slot(ALLEGRO_SHADER_D3D11 *s, const char *name, int stage)
    size_t i;
    int pass;
 
-   for (i = 0; i < s->tex_alias->size(); i++) {
-      if ((*s->tex_alias)[i].first == n) {
-         n = (*s->tex_alias)[i].second;
+   for (i = 0; i < s->samplers->size(); i++) {
+      if (!(*s->samplers)[i].texture.empty() && (*s->samplers)[i].texture == n) {
+         n = (*s->samplers)[i].sampler;
          break;
       }
    }
@@ -363,6 +426,208 @@ static const char *ps_target(ALLEGRO_DISPLAY_D3D11 *d)
    if (d->level >= D3D_FEATURE_LEVEL_11_0) return "ps_5_0";
    if (d->level >= D3D_FEATURE_LEVEL_10_1) return "ps_4_1";
    return "ps_4_0";
+}
+
+
+/* ---- the alpha test ------------------------------------------------ */
+
+/* Direct3D 11 has no alpha test (Direct3D 9 applied D3DRS_ALPHATESTENABLE
+ * whatever the shader). The pixel source again, its ps_main renamed and
+ * called from a new ps_main that discards a pixel whose alpha (0..255, as
+ * D3D9 compared it) fails the test against the reference. The test's
+ * function and reference come from a constant buffer of their own (b13), so
+ * the shader's own constants keep their places. Only for a ps_main that
+ * returns float4 / half4, or a struct with a COLOR0 / SV_Target member. */
+static bool alpha_wrapper(const std::string &src, std::string *out)
+{
+   size_t pos = 0;
+
+   while ((pos = src.find("ps_main", pos)) != std::string::npos) {
+      size_t q = pos + 7, open, close, depth, r, e;
+      std::string ret, params, semantic, names, member;
+      if ((pos > 0 && is_ident_char(src[pos - 1])) || (q < src.size() && is_ident_char(src[q]))) {
+         pos = q;
+         continue;
+      }
+      while (q < src.size() && isspace((unsigned char)src[q])) q++;
+      if (q >= src.size() || src[q] != '(') {
+         pos = q;
+         continue;
+      }
+      open = q;
+      depth = 0;
+      for (close = open; close < src.size(); close++) {
+         if (src[close] == '(') depth++;
+         if (src[close] == ')' && --depth == 0) break;
+      }
+      if (close >= src.size())
+         return false;
+      q = close + 1;
+      while (q < src.size() && isspace((unsigned char)src[q])) q++;
+      if (q >= src.size() || (src[q] != ':' && src[q] != '{')) {
+         pos = close; /* a call (the technique's compile ps_main()) */
+         continue;
+      }
+      /* a definition: the return type before it, the semantic after it */
+      r = pos;
+      while (r > 0 && isspace((unsigned char)src[r - 1])) r--;
+      e = r;
+      while (r > 0 && is_ident_char(src[r - 1])) r--;
+      ret = src.substr(r, e - r);
+      if (ret != "float4" && ret != "half4") {
+         /* a struct: its COLOR0 / SV_Target member */
+         size_t sp = src.find("struct " + ret);
+         size_t sb = sp == std::string::npos ? sp : src.find('{', sp);
+         size_t se = sb == std::string::npos ? sb : src.find('}', sb);
+         size_t st;
+         if (se == std::string::npos)
+            return false;
+         st = sb + 1;
+         while (st < se && member.empty()) {
+            size_t semi = src.find(';', st);
+            std::string decl, sem;
+            size_t colon, a2, b2;
+            if (semi == std::string::npos || semi > se)
+               break;
+            decl = src.substr(st, semi - st);
+            st = semi + 1;
+            colon = decl.find(':');
+            if (colon == std::string::npos)
+               continue;
+            sem = trim_lower(decl.substr(colon + 1));
+            if (sem != "color0" && sem != "color" && sem != "sv_target" && sem != "sv_target0")
+               continue;
+            b2 = colon;
+            while (b2 > 0 && !is_ident_char(decl[b2 - 1])) b2--;
+            a2 = b2;
+            while (a2 > 0 && is_ident_char(decl[a2 - 1])) a2--;
+            member = "." + decl.substr(a2, b2 - a2);
+         }
+         if (member.empty())
+            return false;
+      }
+      {
+         size_t b = src.find('{', q);
+         if (b == std::string::npos)
+            return false;
+         semantic = src.substr(q, b - q);
+      }
+      params = src.substr(open + 1, close - open - 1);
+      /* the parameters' names: the last identifier before a ':' or the end */
+      {
+         size_t st = 0;
+         int n = 0;
+         while (st <= params.size()) {
+            size_t comma = params.find(',', st);
+            std::string one = params.substr(st, comma == std::string::npos ? std::string::npos : comma - st);
+            size_t colon = one.find(':');
+            size_t a2, b2;
+            if (colon != std::string::npos)
+               one = one.substr(0, colon);
+            b2 = one.size();
+            while (b2 > 0 && !is_ident_char(one[b2 - 1])) b2--;
+            a2 = b2;
+            while (a2 > 0 && is_ident_char(one[a2 - 1])) a2--;
+            if (b2 > a2 && one.substr(a2, b2 - a2) != "void") {
+               if (n++)
+                  names += ", ";
+               names += one.substr(a2, b2 - a2);
+            }
+            if (comma == std::string::npos)
+               break;
+            st = comma + 1;
+         }
+      }
+      *out = "#define ps_main icbm_user_ps_main\n#line 1\n" + src +
+         "\n#undef ps_main\n"
+         "cbuffer icbm_alpha_test : register(b13) { float4 icbm_alpha; };\n" +
+         ret + " ps_main(" + params + ") " + semantic + "\n{\n"
+         /* "pass" is a keyword of the effects syntax; icbm_ names keep clear of the shader's */
+         "   " + ret + " icbm_c = icbm_user_ps_main(" + names + ");\n"
+         "   float icbm_a = floor(saturate(icbm_c" + member + ".a) * 255.0 + 0.5), icbm_v = icbm_alpha.y;\n"
+         "   int icbm_f = (int)icbm_alpha.x;\n"
+         "   bool icbm_ok = icbm_f == 1 || (icbm_f == 2 && icbm_a < icbm_v) || (icbm_f == 3 && icbm_a == icbm_v) ||\n"
+         "      (icbm_f == 4 && icbm_a <= icbm_v) || (icbm_f == 5 && icbm_a > icbm_v) ||\n"
+         "      (icbm_f == 6 && icbm_a != icbm_v) || (icbm_f == 7 && icbm_a >= icbm_v);\n"
+         "   if (!icbm_ok) discard;\n"
+         "   return icbm_c;\n"
+         "}\n";
+      return true;
+   }
+   return false;
+}
+
+
+static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code)
+{
+   ID3D11ShaderReflection *refl = NULL;
+   D3D11_SHADER_DESC desc;
+   UINT i;
+   int found = 0;
+   bool ok = true;
+
+   if (FAILED(reflect_fn(code->GetBufferPointer(), code->GetBufferSize(), icbm_iid_reflection, (void **)&refl)))
+      return false;
+   refl->GetDesc(&desc);
+   for (i = 0; ok && i < desc.BoundResources; i++) {
+      D3D11_SHADER_INPUT_BIND_DESC bd;
+      size_t k;
+      bool match = false;
+      refl->GetResourceBindingDesc(i, &bd);
+      if (bd.Type == D3D_SIT_CBUFFER) {
+         D3D11_SHADER_BUFFER_DESC cbd;
+         if (bd.BindPoint == 13)
+            continue;
+         refl->GetConstantBufferByName(bd.Name)->GetDesc(&cbd);
+         for (k = 0; k < s->cbufs[1]->size(); k++) {
+            ICBM_D3D11_CBUF &cb = (*s->cbufs[1])[k];
+            if (cb.slot == bd.BindPoint && cb.data.size() == ((cbd.Size + 15) & ~15u))
+               match = true;
+         }
+         ok = match;
+         found++;
+      }
+      else {
+         if (bd.Type == D3D_SIT_TEXTURE || bd.Type == D3D_SIT_SAMPLER) {
+            for (k = 0; k < s->res->size(); k++) {
+               ICBM_D3D11_RES &r = (*s->res)[k];
+               if (r.stage == 1 && r.type == bd.Type && r.slot == bd.BindPoint && r.name == bd.Name)
+                  match = true;
+            }
+            ok = match;
+         }
+      }
+   }
+   refl->Release();
+   return ok && found == (int)s->cbufs[1]->size();
+}
+
+
+static ID3D11PixelShader *alpha_variant(ALLEGRO_SHADER_D3D11 *s)
+{
+   ALLEGRO_DISPLAY_D3D11 *d = s->display;
+   std::string src;
+   ID3DBlob *code;
+
+   if (s->ps_alpha_state)
+      return s->ps_alpha;
+   s->ps_alpha_state = -1;
+   if (!alpha_wrapper(*s->ps_src, &src)) {
+      ALLEGRO_WARN("alpha test: ps_main not found or not float4; the shader draws without it\n");
+      return NULL;
+   }
+   code = compile(s, src, "ps_main", ps_target(d));
+   if (!code)
+      return NULL;
+   if (same_constants(s, code) &&
+         SUCCEEDED(d->dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &s->ps_alpha))) {
+      s->ps_alpha_state = 1;
+   }
+   else {
+      ALLEGRO_WARN("alpha test: the wrapped pixel shader differs; the shader draws without it\n");
+   }
+   code->Release();
+   return s->ps_alpha;
 }
 
 
@@ -423,8 +688,9 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
       return false;
    }
    s->vs_code = vcode;
+   *s->ps_src = ps_full;
 
-   find_sampler_aliases(s, vs_full + "\n" + ps_full);
+   find_samplers(s, vs_full + "\n" + ps_full);
    if (!reflect(s, vcode, 0) || !reflect(s, pcode, 1)) {
       set_log(shader, "D3DReflect failed");
       pcode->Release();
@@ -456,6 +722,21 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
          for (i = 0; i < s->res->size(); i++) {
             if ((*s->res)[i].stage == 1 && (*s->res)[i].type == D3D_SIT_TEXTURE && (*s->res)[i].slot == 0)
                s->tex_slot[st] = 0;
+         }
+      }
+      {
+         /* which sampler_state block each sampler slot is */
+         size_t i, k;
+         for (k = 0; k < ICBM_D3D11_MAX_TEX; k++)
+            s->smp_info[st][k] = -1;
+         for (i = 0; i < s->res->size(); i++) {
+            ICBM_D3D11_RES &r = (*s->res)[i];
+            if (r.stage != st || r.type != D3D_SIT_SAMPLER)
+               continue;
+            for (k = 0; k < s->samplers->size(); k++) {
+               if ((*s->samplers)[k].sampler == r.name)
+                  s->smp_info[st][r.slot] = (int)k;
+            }
          }
       }
       s->max_slot[st] = s->tex_slot[st];
@@ -518,7 +799,8 @@ static void d3d11_destroy_shader(ALLEGRO_SHADER *shader)
    delete s->cbufs[1];
    delete s->vars;
    delete s->res;
-   delete s->tex_alias;
+   delete s->samplers;
+   delete s->ps_src;
    delete s->layouts;
    al_free(s);
 }
@@ -720,9 +1002,28 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
       d->ctx->VSSetShader(s->vs, NULL, 0);
       d->cur_vs = s->vs;
    }
-   if (d->cur_ps != s->ps) {
-      d->ctx->PSSetShader(s->ps, NULL, 0);
-      d->cur_ps = s->ps;
+   {
+      ID3D11PixelShader *ps = s->ps;
+      ALLEGRO_DISPLAY *disp2 = (ALLEGRO_DISPLAY *)d;
+      if (disp2->render_state.alpha_test && disp2->render_state.alpha_function != ALLEGRO_RENDER_ALWAYS) {
+         ID3D11PixelShader *pa = alpha_variant(s);
+         if (pa) {
+            float v[4] = { (float)disp2->render_state.alpha_function, (float)disp2->render_state.alpha_test_value, 0, 0 };
+            ps = pa;
+            if (memcmp(v, d->alpha_cb_data, sizeof(v)) != 0) {
+               d->ctx->UpdateSubresource(d->alpha_cb, 0, NULL, v, 0, 0);
+               memcpy(d->alpha_cb_data, v, sizeof(v));
+            }
+            if (d->cur_cb[1][13] != d->alpha_cb) {
+               d->ctx->PSSetConstantBuffers(13, 1, &d->alpha_cb);
+               d->cur_cb[1][13] = d->alpha_cb;
+            }
+         }
+      }
+      if (d->cur_ps != ps) {
+         d->ctx->PSSetShader(ps, NULL, 0);
+         d->cur_ps = ps;
+      }
    }
 
    for (st = 0; st < 2; st++) {
@@ -754,7 +1055,7 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
          if (slot == s->tex_slot[st] && texture)
             b = texture;
          srv = srv_of(d, b);
-         smp = _al_d3d11_sampler_for(d, b);
+         smp = _al_d3d11_sampler_for(d, b, s->smp_info[st][slot] >= 0 ? &(*s->samplers)[s->smp_info[st][slot]] : NULL);
          if (d->cur_srv[st][slot] != srv) {
             if (st == 0)
                d->ctx->VSSetShaderResources(slot, 1, &srv);
