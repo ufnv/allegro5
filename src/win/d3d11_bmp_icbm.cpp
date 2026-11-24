@@ -234,9 +234,9 @@ static void d3d11_destroy_bitmap(ALLEGRO_BITMAP *bitmap)
    if (d) {
       ALLEGRO_DISPLAY *disp = (ALLEGRO_DISPLAY *)d;
       if (disp->cache_texture == (uintptr_t)bitmap)
-         _al_d3d11_flush(d);
+         _al_d3d11_flush_if_current(d);
       if (d->target == bitmap || (d->target && d->target->parent == bitmap)) {
-         _al_d3d11_flush(d);
+         _al_d3d11_flush_if_current(d);
          d->ctx->OMSetRenderTargets(0, NULL, NULL);
          d->target = NULL;
       }
@@ -367,7 +367,9 @@ static ALLEGRO_LOCKED_REGION *d3d11_lock_region(ALLEGRO_BITMAP *bitmap, int x, i
    if (f < 0)
       return NULL;
 
-   _al_d3d11_flush(d);
+   /* the display's batched quads first - by the thread drawing them only:
+    * ICBM fills video bitmaps from worker threads (BigTextureHandler) */
+   _al_d3d11_flush_if_current(d);
 
    e->lock_pitch = w * psize;
    e->lock_buffer = (unsigned char *)al_malloc((size_t)e->lock_pitch * h);
@@ -468,7 +470,7 @@ static ALLEGRO_LOCKED_REGION *d3d11_lock_compressed_region(ALLEGRO_BITMAP *bitma
 
    if (!_al_pixel_format_is_compressed(tf))
       return NULL;
-   _al_d3d11_flush(e->display);
+   _al_d3d11_flush_if_current(e->display);
    e->lock_pitch = ((w + bw - 1) / bw) * bsize;
    e->lock_buffer = (unsigned char *)al_malloc((size_t)e->lock_pitch * rows);
    if (!e->lock_buffer)
