@@ -57,6 +57,13 @@
    #pragma warning(pop)
 #endif
 
+/* the Direct3D 11 driver's HDR (d3d11_hdr_icbm.cpp) */
+int _al_d3d11_hdr_mode(ALLEGRO_DISPLAY *display);
+void _al_d3d11_hdr_set_enabled(ALLEGRO_DISPLAY *display, bool enabled);
+void _al_d3d11_hdr_get_levels(ALLEGRO_DISPLAY *display, float *sdr_white_nits, float *max_nits);
+void _al_d3d11_hdr_set_levels(ALLEGRO_DISPLAY *display, float sdr_white_nits, float max_nits);
+void _al_d3d11_hdr_window_message(ALLEGRO_DISPLAY *display, UINT message);
+
 #define ICBM_HDR_BUFFERS 3
 #define ICBM_HDR_RECHECK      1.0   /* check again this long after a change notification */
 #define ICBM_HDR_CHECK_PERIOD 5.0   /* safety check without notification (SDR brightness slider) */
@@ -446,8 +453,10 @@ extern "C" void _al_d3d_icbm_window_message(ALLEGRO_DISPLAY *display, UINT messa
 
    if (!display || !(display->flags & ALLEGRO_DIRECT3D_INTERNAL))
       return;
-   if (al_get_display_d3d11(display)) /* not an ALLEGRO_DISPLAY_D3D */
+   if (al_get_display_d3d11(display)) { /* not an ALLEGRO_DISPLAY_D3D */
+      _al_d3d11_hdr_window_message(display, message);
       return;
+   }
    hdr = icbm_hdr((ALLEGRO_DISPLAY_D3D *)display);
    if (!hdr)
       return;
@@ -1160,13 +1169,42 @@ static void icbm_hdr_idle(ALLEGRO_DISPLAY_D3D *d)
    al_unlock_mutex(present_mutex);
 }
 
+/* ---- shared with the Direct3D 11 driver (d3d11_hdr_icbm.cpp) --------- */
+
+
+int _al_icbm_hdr_new_mode(void)
+{
+   return icbm_hdr_new_mode;
+}
+
+bool _al_icbm_hdr_any_monitor(void)
+{
+   return icbm_hdr_any_monitor_hdr();
+}
+
+bool _al_icbm_hdr_query(HMONITOR monitor, bool *hdr, float *sdr_white, float *max_nits, bool *max_reported)
+{
+   ICBM_HDR_MONITOR m;
+   bool found = icbm_hdr_query_monitor(monitor, &m);
+   *hdr = m.hdr;
+   *sdr_white = m.sdr_white;
+   *max_nits = m.max_nits;
+   *max_reported = m.max_reported;
+   return found;
+}
+
+const char *_al_icbm_hdr_output_shader(void)
+{
+   return icbm_hdr_shader;
+}
+
 /* ---- public API ------------------------------------------------------ */
 
 static ALLEGRO_DISPLAY_D3D *icbm_hdr_d3d_display(ALLEGRO_DISPLAY *display)
 {
    if (!display || !(al_get_display_flags(display) & ALLEGRO_DIRECT3D_INTERNAL))
       return NULL;
-   if (al_get_display_d3d11(display)) /* the Direct3D 11 driver has no HDR path */
+   if (al_get_display_d3d11(display)) /* its own HDR (d3d11_hdr_icbm.cpp) */
       return NULL;
    return (ALLEGRO_DISPLAY_D3D *)display;
 }
@@ -1193,6 +1231,8 @@ int al_get_display_hdr(ALLEGRO_DISPLAY *display)
    ALLEGRO_DISPLAY_D3D *d = icbm_hdr_d3d_display(display);
    ICBM_HDR *hdr = d ? icbm_hdr(d) : NULL;
 
+   if (al_get_display_d3d11(display))
+      return _al_d3d11_hdr_mode(display);
    return hdr && hdr->active ? hdr->mode : ALLEGRO_HDR_OFF;
 }
 
@@ -1206,6 +1246,8 @@ void al_set_display_hdr_enabled(ALLEGRO_DISPLAY *display, bool enabled)
    ALLEGRO_DISPLAY_D3D *d = icbm_hdr_d3d_display(display);
    ICBM_HDR *hdr = d ? icbm_hdr(d) : NULL;
 
+   if (al_get_display_d3d11(display))
+      _al_d3d11_hdr_set_enabled(display, enabled);
    if (hdr)
       hdr->enabled = enabled;
 }
@@ -1222,6 +1264,11 @@ void al_get_display_hdr_levels(ALLEGRO_DISPLAY *display, float *sdr_white_nits, 
    ICBM_HDR *hdr = d ? icbm_hdr(d) : NULL;
    bool on = hdr && hdr->active;
 
+   if (al_get_display_d3d11(display)) {
+      _al_d3d11_hdr_get_levels(display, sdr_white_nits, max_nits);
+      return;
+   }
+
    if (sdr_white_nits)
       *sdr_white_nits = on ? hdr->levels.sdr_white : 0.0f;
    if (max_nits)
@@ -1237,6 +1284,8 @@ void al_set_display_hdr_levels(ALLEGRO_DISPLAY *display, float sdr_white_nits, f
    ALLEGRO_DISPLAY_D3D *d = icbm_hdr_d3d_display(display);
    ICBM_HDR *hdr = d ? icbm_hdr(d) : NULL;
 
+   if (al_get_display_d3d11(display))
+      _al_d3d11_hdr_set_levels(display, sdr_white_nits, max_nits);
    if (!hdr)
       return;
    al_lock_mutex(present_mutex);

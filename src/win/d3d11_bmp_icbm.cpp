@@ -8,6 +8,7 @@
  */
 
 #include "d3d11_icbm.h"
+#include <math.h>
 
 #include "allegro5/internal/aintern_pixels.h"
 #include "allegro5/internal/aintern_memblit.h"
@@ -308,6 +309,49 @@ static bool read_back(ALLEGRO_BITMAP_EXTRA_D3D11 *e, int x, int y, int w, int h,
 }
 
 
+/* The HDR backbuffer: FP16 texels, ABGR_F32 for Allegro. */
+static bool is_half(ALLEGRO_BITMAP_EXTRA_D3D11 *e)
+{
+   return e->dxgi_format == DXGI_FORMAT_R16G16B16A16_FLOAT && e->texture_format == ALLEGRO_PIXEL_FORMAT_ABGR_F32;
+}
+
+static float half_to_float(unsigned short h)
+{
+   unsigned int s = (h >> 15) & 1, ex = (h >> 10) & 31, m = h & 1023, bits;
+   float f;
+   if (ex == 0) {
+      f = ldexpf((float)m, -24);
+      return s ? -f : f;
+   }
+   if (ex == 31)
+      bits = (s << 31) | 0x7F800000u | (m << 13);
+   else
+      bits = (s << 31) | ((ex + 112) << 23) | (m << 13);
+   memcpy(&f, &bits, 4);
+   return f;
+}
+
+static unsigned short float_to_half(float f)
+{
+   unsigned int bits, s, m;
+   int ex;
+   memcpy(&bits, &f, 4);
+   s = (bits >> 16) & 0x8000;
+   ex = (int)((bits >> 23) & 255) - 127 + 15;
+   m = bits & 0x7FFFFF;
+   if (((bits >> 23) & 255) == 255)
+      return (unsigned short)(s | 0x7C00 | (m ? 0x200 : 0));
+   if (ex >= 31)
+      return (unsigned short)(s | 0x7C00);
+   if (ex <= 0) {
+      if (ex < -10)
+         return (unsigned short)s;
+      m |= 0x800000;
+      return (unsigned short)(s | ((m >> (14 - ex)) + ((m >> (13 - ex)) & 1)));
+   }
+   return (unsigned short)(s + (ex << 10) + (m >> 13) + ((m >> 12) & 1));
+}
+
 static ALLEGRO_LOCKED_REGION *d3d11_lock_region(ALLEGRO_BITMAP *bitmap, int x, int y, int w, int h,
    int format, int flags)
 {
@@ -329,6 +373,20 @@ static ALLEGRO_LOCKED_REGION *d3d11_lock_region(ALLEGRO_BITMAP *bitmap, int x, i
    e->lock_buffer = (unsigned char *)al_malloc((size_t)e->lock_pitch * h);
    if (!e->lock_buffer)
       return NULL;
+   if (!(flags & ALLEGRO_LOCK_WRITEONLY) && is_half(e)) {
+      unsigned short *tmp = (unsigned short *)al_malloc((size_t)w * h * 8);
+      bool ok = tmp && read_back(e, x, y, w, h, (unsigned char *)tmp, w * 8, w * 8, h);
+      int i;
+      for (i = 0; ok && i < w * h * 4; i++)
+         ((float *)e->lock_buffer)[i] = half_to_float(tmp[i]);
+      al_free(tmp);
+      if (!ok) {
+         al_free(e->lock_buffer);
+         e->lock_buffer = NULL;
+         return NULL;
+      }
+      flags |= ALLEGRO_LOCK_WRITEONLY; /* read */
+   }
    if (!(flags & ALLEGRO_LOCK_WRITEONLY)) {
       if (!read_back(e, x, y, w, h, e->lock_buffer, e->lock_pitch, e->lock_pitch, h)) {
          ALLEGRO_ERROR("Reading back a %dx%d region failed\n", w, h);
@@ -349,7 +407,7 @@ static ALLEGRO_LOCKED_REGION *d3d11_lock_region(ALLEGRO_BITMAP *bitmap, int x, i
       bitmap->locked_region.data = al_malloc((size_t)bitmap->locked_region.pitch * h);
       bitmap->locked_region.format = f;
       bitmap->locked_region.pixel_size = al_get_pixel_size(f);
-      if (!(flags & ALLEGRO_LOCK_WRITEONLY)) {
+      if (!(bitmap->lock_flags & ALLEGRO_LOCK_WRITEONLY)) {
          _al_convert_bitmap_data(e->lock_buffer, tf, e->lock_pitch,
             bitmap->locked_region.data, f, bitmap->locked_region.pitch,
             0, 0, 0, 0, w, h);
@@ -378,7 +436,19 @@ static void d3d11_unlock_region(ALLEGRO_BITMAP *bitmap)
       box.left = bitmap->lock_x; box.right = bitmap->lock_x + bitmap->lock_w;
       box.top = bitmap->lock_y; box.bottom = bitmap->lock_y + bitmap->lock_h;
       box.front = 0; box.back = 1;
-      d->ctx->UpdateSubresource(e->tex, 0, &box, e->lock_buffer, e->lock_pitch, 0);
+      if (is_half(e)) {
+         int n = bitmap->lock_w * bitmap->lock_h * 4, i;
+         unsigned short *tmp = (unsigned short *)al_malloc((size_t)n * 2);
+         if (tmp) {
+            for (i = 0; i < n; i++)
+               tmp[i] = float_to_half(((float *)e->lock_buffer)[i]);
+            d->ctx->UpdateSubresource(e->tex, 0, &box, tmp, bitmap->lock_w * 8, 0);
+            al_free(tmp);
+         }
+      }
+      else {
+         d->ctx->UpdateSubresource(e->tex, 0, &box, e->lock_buffer, e->lock_pitch, 0);
+      }
       if (e->mip_levels > 1)
          e->mipmaps_dirty = true;
    }
@@ -555,10 +625,17 @@ ALLEGRO_BITMAP *_al_d3d11_create_backbuffer(ALLEGRO_DISPLAY_D3D11 *d)
       return NULL;
    e = (ALLEGRO_BITMAP_EXTRA_D3D11 *)bb->extra;
    e->is_backbuffer = true;
-   bb->_format = disp->backbuffer_format;
-   bb->_memory_format = disp->backbuffer_format;
-   e->texture_format = disp->backbuffer_format;
-   e->dxgi_format = d->bb_format;
+   if (d->hdr_mode) {
+      /* FP16; locks convert to and from 32-bit floats */
+      bb->_format = ALLEGRO_PIXEL_FORMAT_ABGR_F32;
+      e->dxgi_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+   }
+   else {
+      bb->_format = disp->backbuffer_format;
+      e->dxgi_format = d->bb_format;
+   }
+   bb->_memory_format = bb->_format;
+   e->texture_format = bb->_format;
    bb->_display = disp;
    bb->w = disp->w;
    bb->h = disp->h;
@@ -581,17 +658,50 @@ bool _al_d3d11_backbuffer_attach(ALLEGRO_DISPLAY_D3D11 *d)
    ALLEGRO_BITMAP_EXTRA_D3D11 *e = (ALLEGRO_BITMAP_EXTRA_D3D11 *)bb->extra;
    ALLEGRO_DISPLAY *disp = (ALLEGRO_DISPLAY *)d;
 
-   if (FAILED(d->swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&e->tex)))
-      return false;
-   if (FAILED(d->dev->CreateRenderTargetView(e->tex, NULL, &e->rtv)))
-      return false;
-   /* readable as a texture when the swap chain allows it */
-   if (FAILED(d->dev->CreateShaderResourceView(e->tex, NULL, &e->srv)))
-      e->srv = NULL;
+   if (d->hdr_mode) {
+      /* the swap chain's buffer only for the output pass; drawing goes into
+       * an FP16 texture of the window's size */
+      ID3D11Texture2D *sc = NULL;
+      D3D11_TEXTURE2D_DESC td;
+      if (FAILED(d->swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&sc)))
+         return false;
+      if (FAILED(d->dev->CreateRenderTargetView(sc, NULL, &d->sc_rtv))) {
+         sc->Release();
+         return false;
+      }
+      sc->Release();
+      memset(&td, 0, sizeof(td));
+      td.Width = disp->w;
+      td.Height = disp->h;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      if (FAILED(d->dev->CreateTexture2D(&td, NULL, &e->tex)) ||
+          FAILED(d->dev->CreateRenderTargetView(e->tex, NULL, &e->rtv)) ||
+          FAILED(d->dev->CreateShaderResourceView(e->tex, NULL, &e->srv)))
+         return false;
+      {
+         float zero[4] = { 0, 0, 0, 1 };
+         d->ctx->ClearRenderTargetView(e->rtv, zero);
+      }
+      bb->pitch = disp->w * 16;
+   }
+   else {
+      if (FAILED(d->swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&e->tex)))
+         return false;
+      if (FAILED(d->dev->CreateRenderTargetView(e->tex, NULL, &e->rtv)))
+         return false;
+      /* readable as a texture when the swap chain allows it */
+      if (FAILED(d->dev->CreateShaderResourceView(e->tex, NULL, &e->srv)))
+         e->srv = NULL;
+      bb->pitch = disp->w * 4;
+   }
    e->mip_levels = 1;
    bb->w = disp->w;
    bb->h = disp->h;
-   bb->pitch = disp->w * 4;
    if (d->depth_bits > 0) {
       if (!_al_d3d11_bitmap_depth(d, bb))
          ALLEGRO_WARN("No depth buffer for the backbuffer\n");
@@ -604,6 +714,10 @@ void _al_d3d11_backbuffer_detach(ALLEGRO_DISPLAY_D3D11 *d)
 {
    if (d->backbuffer)
       _al_d3d11_destroy_bitmap_resources(d->backbuffer);
+   if (d->sc_rtv) {
+      d->sc_rtv->Release();
+      d->sc_rtv = NULL;
+   }
 }
 
 /* vim: set sts=3 sw=3 et: */

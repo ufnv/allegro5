@@ -1140,6 +1140,8 @@ static void window_thread_proc(void *arg)
    win->thread_ended = false;
    win->end_thread = false;
    p->init_failed = false;
+   if (p->display->hdr_requested)
+      _al_d3d11_hdr_window_thread(p->display);
    SetEvent(p->AckEvent);
 
    while (!win->end_thread) {
@@ -1253,8 +1255,10 @@ static bool create_swap_chain(ALLEGRO_DISPLAY_D3D11 *d)
          ALLEGRO_INFO("Adapter: %ls\n", ad.Description);
    }
 
-   d->bb_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-   for (t = first; t < 3 && FAILED(hr); t++) {
+   d->bb_format = d->hdr_mode ? _al_d3d11_hdr_swap_format(d->hdr_mode) : DXGI_FORMAT_B8G8R8A8_UNORM;
+   if (d->hdr_mode && first > 1)
+      first = 1; /* HDR needs the flip model */
+   for (t = first; t < (d->hdr_mode ? 2 : 3) && FAILED(hr); t++) {
       for (srv = 1; srv >= 0 && FAILED(hr); srv--) {
          DXGI_SWAP_CHAIN_DESC sd;
          bool flip = t < 2;
@@ -1287,6 +1291,14 @@ static bool create_swap_chain(ALLEGRO_DISPLAY_D3D11 *d)
    if (FAILED(hr)) {
       ALLEGRO_ERROR("CreateSwapChain failed: 0x%08X\n", (unsigned)hr);
       return false;
+   }
+   if (d->hdr_mode && !_al_d3d11_hdr_setup(d)) {
+      /* SDR swap chain instead */
+      ALLEGRO_WARN("HDR not available: SDR\n");
+      d->swap->Release();
+      d->swap = NULL;
+      d->hdr_mode = ALLEGRO_HDR_OFF;
+      return create_swap_chain(d);
    }
    return true;
 }
@@ -1323,6 +1335,7 @@ static void release_device(ALLEGRO_DISPLAY_D3D11 *d)
       delete d->samplers;
       d->samplers = NULL;
    }
+   _al_d3d11_hdr_destroy(d);
    if (d->rasterizer) { d->rasterizer->Release(); d->rasterizer = NULL; }
    if (d->vb_ring) { d->vb_ring->Release(); d->vb_ring = NULL; }
    if (d->ib_ring) { d->ib_ring->Release(); d->ib_ring = NULL; }
@@ -1414,6 +1427,8 @@ static ALLEGRO_DISPLAY *d3d11_create_display(int w, int h)
    eds = _al_get_new_display_settings();
    memcpy(&disp->extra_settings, eds, sizeof(*eds));
    d->vsync = al_get_new_display_option(ALLEGRO_VSYNC, NULL);
+   d->hdr_requested = _al_d3d11_hdr_requested();
+   d->hdr_mode = d->hdr_requested;
    d->depth_bits = al_get_new_display_option(ALLEGRO_DEPTH_SIZE, NULL);
    _al_set_color_components(ALLEGRO_PIXEL_FORMAT_XRGB_8888, &disp->extra_settings, ALLEGRO_REQUIRE);
    disp->backbuffer_format = ALLEGRO_PIXEL_FORMAT_XRGB_8888;
@@ -1525,14 +1540,16 @@ static void d3d11_flip_display(ALLEGRO_DISPLAY *disp)
    HRESULT hr;
 
    _al_d3d11_flush(d);
+   if (d->hdr_mode)
+      _al_d3d11_hdr_output(d);
    hr = d->swap->Present(interval, pflags);
    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
       ALLEGRO_ERROR("Present: device removed (0x%08X, reason 0x%08X)\n", (unsigned)hr,
          (unsigned)d->dev->GetDeviceRemovedReason());
    }
    d->occluded = (hr == DXGI_STATUS_OCCLUDED);
-   /* the flip model unbinds the back buffer */
-   if (d->flip_model && d->target)
+   /* the flip model unbinds the back buffer; the HDR pass bound its own */
+   if ((d->flip_model || d->hdr_mode) && d->target)
       bind_target(d);
 }
 
