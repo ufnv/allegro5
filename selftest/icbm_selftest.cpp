@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string>
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (cond) printf("  ok   "); else { printf("  FAIL "); failures++; } \
@@ -1257,6 +1258,39 @@ static bool near_rgb(ALLEGRO_BITMAP *b, int x, int y, int r, int g, int bl, int 
 #define RGB_CHECK(b, x, y, r, g, bl, what) do { int r_, g_, b_; rgb_at(b, x, y, &r_, &g_, &b_); \
    CHECK(near_rgb(b, x, y, r, g, bl), "%s: (%d,%d,%d) expected (%d,%d,%d)", what, r_, g_, b_, r, g, bl); } while (0)
 
+struct WorkerLockJob {
+   ALLEGRO_BITMAP *fill, *read;
+   bool had_display, crashed, locked;
+   unsigned read_value;
+};
+
+static void worker_lock_body(WorkerLockJob *job)
+{
+   ALLEGRO_LOCKED_REGION *lr = al_lock_bitmap(job->fill, ALLEGRO_PIXEL_FORMAT_ARGB_8888, ALLEGRO_LOCK_WRITEONLY);
+   if (lr) {
+      for (int y = 0; y < 16; y++)
+         for (int x = 0; x < 16; x++)
+            *(uint32_t *)((char *)lr->data + y * lr->pitch + x * 4) = 0xFF4080C0;
+      al_unlock_bitmap(job->fill);
+      job->locked = true;
+   }
+   lr = al_lock_bitmap(job->read, ALLEGRO_PIXEL_FORMAT_ARGB_8888, ALLEGRO_LOCK_READONLY);
+   if (lr) {
+      job->read_value = *(uint32_t *)((char *)lr->data + 9 * lr->pitch + 9 * 4);
+      al_unlock_bitmap(job->read);
+   }
+}
+
+static void *worker_lock(ALLEGRO_THREAD *t, void *arg)
+{
+   (void)t;
+   WorkerLockJob *job = (WorkerLockJob *)arg;
+   job->had_display = al_get_current_display() != NULL;
+   __try { worker_lock_body(job); }
+   __except (EXCEPTION_EXECUTE_HANDLER) { job->crashed = true; }
+   return NULL;
+}
+
 /* topic 22: the Direct3D 11 display driver */
 static void test_d3d11(void)
 {
@@ -1364,6 +1398,29 @@ static void test_d3d11(void)
    }
    RGB_CHECK(lk, 9, 9, 0x10, 0x20, 0x30, "write-only lock of the whole bitmap");
 
+   /* a worker thread without a display fills one video bitmap and reads
+    * another while the main thread holds batched quads (ICBM's
+    * BigTextureHandler loads its map tiles so) */
+   {
+      WorkerLockJob job;
+      memset(&job, 0, sizeof job);
+      job.fill = al_create_bitmap(16, 16);
+      job.read = lk;
+      al_set_target_backbuffer(d);
+      al_hold_bitmap_drawing(true);
+      al_draw_bitmap(src, 0, 0, 0); /* a quad waiting in the cache */
+      ALLEGRO_THREAD *th = al_create_thread(worker_lock, &job);
+      al_start_thread(th);
+      al_join_thread(th, NULL);
+      al_destroy_thread(th);
+      al_hold_bitmap_drawing(false);
+      CHECK(!job.had_display && !job.crashed && job.locked,
+         "locks from a worker thread without a display (no crash, locked: %d)", job.locked);
+      RGB_CHECK(job.fill, 3, 3, 0x40, 0x80, 0xC0, "the worker's write-only fill reached the texture");
+      CHECK(job.read_value == 0xFF102030u, "the worker read the other bitmap (0x%08X)", job.read_value);
+      al_destroy_bitmap(job.fill);
+   }
+
    /* primitives: fan, loop, indexed, buffers, custom decl with a texture */
    al_set_target_backbuffer(d);
    al_clear_to_color(al_map_rgb(0, 0, 0));
@@ -1459,7 +1516,7 @@ static void test_d3d11(void)
          "texture al_tex;\n"
          "sampler2D s = sampler_state { texture = <al_tex>; };\n"
          "texture other_tex;\n"
-         "sampler2D s2 = sampler_state { texture = <other_tex>; };\n"
+         "sampler2D s2 : register(s1) = sampler_state { texture = <other_tex>; };\n" /* flat_range_f's form */
          "float4 ps_main(VS_OUTPUT Input) : COLOR0\n"
          "{\n"
          "   return tex2D(s, Input.TexCoord) * 0.5 + tex2D(s2, float2(0.1, 0.1)) * 0.5;\n"
@@ -1482,6 +1539,44 @@ static void test_d3d11(void)
          al_destroy_bitmap(blue);
       }
       if (sh2) al_destroy_shader(sh2);
+
+      /* textures and samplers numbered apart: sa declared first, sb sampled
+       * first - compatibility mode gives sa sampler s0 / texture t1, sb
+       * sampler s1 / texture t0 (as water_effect_f's NoiseSampler and s) */
+      ALLEGRO_SHADER *sh3 = al_create_shader(ALLEGRO_SHADER_HLSL);
+      static const char *ps3 =
+         "texture tex_a;\n"
+         "sampler2D sa = sampler_state { texture = <tex_a>; };\n"
+         "texture tex_b;\n"
+         "sampler2D sb = sampler_state { texture = <tex_b>; };\n"
+         "float4 ps_main(VS_OUTPUT Input) : COLOR0\n"
+         "{\n"
+         "   float4 b = tex2D(sb, float2(0.5, 0.5));\n"
+         "   float4 a = tex2D(sa, float2(0.5, 0.5));\n"
+         "   return float4(a.r, 0, b.b, 1);\n"
+         "}\n";
+      bool ok3 = sh3 &&
+         al_attach_shader_source(sh3, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+         al_attach_shader_source(sh3, ALLEGRO_PIXEL_SHADER, ps3) && al_build_shader(sh3);
+      CHECK(ok3, "shader with textures and samplers numbered apart builds");
+      if (ok3) {
+         ALLEGRO_BITMAP *ra = al_create_bitmap(4, 4), *bb2 = al_create_bitmap(4, 4);
+         al_set_target_bitmap(ra);
+         al_clear_to_color(al_map_rgb(255, 0, 0));
+         al_set_target_bitmap(bb2);
+         al_clear_to_color(al_map_rgb(0, 0, 255));
+         al_set_target_backbuffer(d);
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(sh3);
+         al_set_shader_sampler("tex_a", ra, 0);
+         al_set_shader_sampler("tex_b", bb2, 1);
+         al_draw_filled_rectangle(10, 10, 20, 20, al_map_rgb(255, 255, 255));
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 15, 15, 255, 0, 255, "each texture reaches its own sampler (tex_a red, tex_b blue)");
+         al_destroy_bitmap(ra);
+         al_destroy_bitmap(bb2);
+      }
+      if (sh3) al_destroy_shader(sh3);
    }
    if (sh) al_destroy_shader(sh);
 
@@ -1689,6 +1784,78 @@ static void test_d3d11(void)
 }
 
 
+/* ICBM_SELFTEST_SHADERS=<list file>: the game's HLSL shaders built on a
+ * Direct3D 11 display, the driver's own way (D3D9 dialect, VPOS, the
+ * alpha test's variant forced by a draw). Each line: pixel file TAB vertex
+ * file TAB defines ("\n" for newlines, may be empty) - tools/check_shaders_d3d11.py
+ * writes it. */
+static std::string read_file(const char *path)
+{
+   std::string s;
+   FILE *f = fopen(path, "rb");
+   char buf[4096];
+   size_t n;
+   if (!f)
+      return s;
+   while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+      s.append(buf, n);
+   fclose(f);
+   return s;
+}
+
+static void test_shader_list(const char *list)
+{
+   printf("[the game's shaders on Direct3D 11: %s]\n", list);
+   al_set_new_display_d3d11(true);
+   al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED);
+   ALLEGRO_DISPLAY *d = al_create_display(320, 200);
+   al_set_new_display_d3d11(false);
+   CHECK(d && al_get_display_d3d11(d), "Direct3D 11 display");
+   if (!d) return;
+   std::string all = read_file(list);
+   size_t pos = 0;
+   while (pos < all.size()) {
+      size_t nl = all.find('\n', pos);
+      std::string line = all.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+      pos = nl == std::string::npos ? all.size() : nl + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#') continue;
+      size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+      if (t2 == std::string::npos) continue;
+      std::string pf = line.substr(0, t1), vf = line.substr(t1 + 1, t2 - t1 - 1), defs = line.substr(t2 + 1), defines;
+      for (size_t k = 0; k < defs.size(); k++) {
+         if (defs[k] == '\\' && k + 1 < defs.size() && defs[k + 1] == 'n') { defines += '\n'; k++; }
+         else defines += defs[k];
+      }
+      std::string ps = defines + read_file(pf.c_str()), vs = defines + read_file(vf.c_str());
+      const char *pn = strrchr(pf.c_str(), '\\') ? strrchr(pf.c_str(), '\\') + 1 : pf.c_str();
+      const char *vn = strrchr(vf.c_str(), '\\') ? strrchr(vf.c_str(), '\\') + 1 : vf.c_str();
+      ALLEGRO_SHADER *sh = al_create_shader(ALLEGRO_SHADER_HLSL);
+      bool ok = sh && al_attach_shader_source(sh, ALLEGRO_VERTEX_SHADER, vs.c_str()) &&
+         al_attach_shader_source(sh, ALLEGRO_PIXEL_SHADER, ps.c_str()) && al_build_shader(sh);
+      CHECK(ok, "%s + %s%s%s%s", vn, pn, defines.empty() ? "" : " (defines)", ok ? "" : ": ", ok ? "" : (sh ? al_get_shader_log(sh) : ""));
+      if (ok) {
+         /* a draw with the alpha test on makes its variant; a failed compile leaves a log */
+         ALLEGRO_VERTEX v[3];
+         memset(v, 0, sizeof v);
+         v[1].x = 10; v[2].y = 10;
+         for (int i = 0; i < 3; i++) v[i].color = al_map_rgb(255, 255, 255);
+         al_set_target_backbuffer(d);
+         al_use_shader(sh);
+         al_set_render_state(ALLEGRO_ALPHA_TEST, 1);
+         al_set_render_state(ALLEGRO_ALPHA_FUNCTION, ALLEGRO_RENDER_GREATER);
+         al_draw_prim(v, NULL, NULL, 0, 3, ALLEGRO_PRIM_TRIANGLE_LIST);
+         al_set_render_state(ALLEGRO_ALPHA_TEST, 0);
+         al_use_shader(NULL);
+         const char *log = al_get_shader_log(sh);
+         CHECK(!log || !log[0], "   its alpha test variant%s%s", log && log[0] ? ": " : "", log && log[0] ? log : "");
+      }
+      if (sh) al_destroy_shader(sh);
+   }
+   al_destroy_display(d);
+}
+
+
 /* ICBM_SELFTEST_BENCH=<seconds>: frames a second of one scene on Direct3D
  * 9Ex, Direct3D 11 and OpenGL (vsync off, 1280x720): 20000 held sprites
  * from one atlas, 2000 lines, 200 filled circles, 50 lines of text. */
@@ -1809,6 +1976,11 @@ int main(int argc, char **argv)
       if (!only || !strcmp(only, "d3d11")) bench_api(ALLEGRO_DIRECT3D, true, "Direct3D 11", argv[2], secs);
       if (!only || !strcmp(only, "opengl")) bench_api(ALLEGRO_OPENGL, false, "OpenGL", argv[2], secs);
       return 0;
+   }
+   if (getenv("ICBM_SELFTEST_SHADERS")) {
+      test_shader_list(getenv("ICBM_SELFTEST_SHADERS"));
+      printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+      return failures ? 1 : 0;
    }
    if (getenv("ICBM_SELFTEST_D3D11_HDR_ONLY")) {
       test_d3d11_hdr();

@@ -104,12 +104,14 @@ ALLEGRO_SHADER *_al_create_shader_d3d11(ALLEGRO_SHADER_PLATFORM platform)
    s->vars = new std::vector<ICBM_D3D11_VAR>();
    s->res = new std::vector<ICBM_D3D11_RES>();
    s->samplers = new std::vector<ICBM_D3D11_SAMPLER_INFO>();
+   s->bindings = new std::vector<ICBM_D3D11_BINDING>();
+   s->bind_names = new std::vector<std::string>();
+   s->user_bmp = new std::vector<ALLEGRO_BITMAP *>();
    s->ps_src = new std::string();
    s->layouts = new std::vector<ICBM_D3D11_LAYOUT>();
-   s->tex_slot[0] = s->tex_slot[1] = -1;
-   s->max_slot[0] = s->max_slot[1] = -1;
+   s->drawn = -1;
+   s->drawn_guess = false;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
-   memset(s->smp_info, 0xFF, sizeof(s->smp_info));
    return (ALLEGRO_SHADER *)s;
 }
 
@@ -162,10 +164,9 @@ static void release_compiled(ALLEGRO_SHADER_D3D11 *s)
          (*s->layouts)[i].layout->Release();
    }
    s->layouts->clear();
-   s->tex_slot[0] = s->tex_slot[1] = -1;
-   s->max_slot[0] = s->max_slot[1] = -1;
+   s->drawn = -1;
+   s->drawn_guess = false;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
-   memset(s->smp_info, 0xFF, sizeof(s->smp_info));
 }
 
 
@@ -227,6 +228,21 @@ static void find_samplers(ALLEGRO_SHADER_D3D11 *s, const std::string &src)
          size_t e;
          p--;
          while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
+         /* "s : register(s1) = sampler_state": past the register to the name
+          * (flat_range_f's RangeDataSampler) */
+         if (p > 0 && src[p - 1] == ')') {
+            int depth = 0;
+            while (p > 0) {
+               char c = src[--p];
+               if (c == ')') depth++;
+               if (c == '(' && --depth == 0) break;
+            }
+            while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
+            while (p > 0 && is_ident_char(src[p - 1])) p--;   /* register */
+            while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
+            if (p > 0 && src[p - 1] == ':') p--;
+            while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
+         }
          e = p;
          while (p > 0 && is_ident_char(src[p - 1])) p--;
          info.sampler = src.substr(p, e - p);
@@ -386,13 +402,13 @@ static bool reflect(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code, int stage)
 }
 
 
-/* Texture slot of `name` in `stage`: a texture of that name, the sampler a
- * D3D9 sampler_state block ties it to, or a sampler of that name. */
-static int find_tex_slot(ALLEGRO_SHADER_D3D11 *s, const char *name, int stage)
+/* The bind_names index of `name`: the sampler a D3D9 sampler_state block
+ * ties that texture variable to, or a texture or sampler of that name. -1:
+ * the shader has none. */
+static int resolve_name(ALLEGRO_SHADER_D3D11 *s, const char *name)
 {
    std::string n = name;
    size_t i;
-   int pass;
 
    for (i = 0; i < s->samplers->size(); i++) {
       if (!(*s->samplers)[i].texture.empty() && (*s->samplers)[i].texture == n) {
@@ -400,14 +416,9 @@ static int find_tex_slot(ALLEGRO_SHADER_D3D11 *s, const char *name, int stage)
          break;
       }
    }
-   for (pass = 0; pass < 2; pass++) {
-      for (i = 0; i < s->res->size(); i++) {
-         ICBM_D3D11_RES &r = (*s->res)[i];
-         if (r.stage != stage || r.name != n)
-            continue;
-         if ((pass == 0 && r.type == D3D_SIT_TEXTURE) || (pass == 1 && r.type == D3D_SIT_SAMPLER))
-            return (int)r.slot;
-      }
+   for (i = 0; i < s->bind_names->size(); i++) {
+      if ((*s->bind_names)[i] == n)
+         return (int)i;
    }
    return -1;
 }
@@ -426,6 +437,390 @@ static const char *ps_target(ALLEGRO_DISPLAY_D3D11 *d)
    if (d->level >= D3D_FEATURE_LEVEL_11_0) return "ps_5_0";
    if (d->level >= D3D_FEATURE_LEVEL_10_1) return "ps_4_1";
    return "ps_4_0";
+}
+
+
+/* ---- VPOS ------------------------------------------------------------ */
+
+struct ICBM_PS_PARAM
+{
+   std::string text, type, name, semantic;  /* semantic upper case */
+};
+
+static std::string trim(const std::string &t)
+{
+   size_t a = 0, b = t.size();
+   while (a < b && isspace((unsigned char)t[a])) a++;
+   while (b > a && isspace((unsigned char)t[b - 1])) b--;
+   return t.substr(a, b - a);
+}
+
+/* The definition of ps_main (not a call such as the technique's compile
+ * ps_main()): where its name is, its return type, parameters and what
+ * follows them up to the body (the return semantic). */
+static bool find_entry(const std::string &src, const char *entry, size_t *name_pos, std::string *ret,
+   std::string *params, std::string *semantic)
+{
+   size_t pos = 0, len = strlen(entry);
+
+   while ((pos = src.find(entry, pos)) != std::string::npos) {
+      size_t q = pos + len, open, close, depth = 0, r, e, b;
+      if ((pos > 0 && is_ident_char(src[pos - 1])) || (q < src.size() && is_ident_char(src[q]))) {
+         pos = q;
+         continue;
+      }
+      while (q < src.size() && isspace((unsigned char)src[q])) q++;
+      if (q >= src.size() || src[q] != '(') {
+         pos = q;
+         continue;
+      }
+      open = q;
+      for (close = open; close < src.size(); close++) {
+         if (src[close] == '(') depth++;
+         if (src[close] == ')' && --depth == 0) break;
+      }
+      if (close >= src.size())
+         return false;
+      q = close + 1;
+      while (q < src.size() && isspace((unsigned char)src[q])) q++;
+      if (q >= src.size() || (src[q] != ':' && src[q] != '{')) {
+         pos = close;
+         continue;
+      }
+      b = src.find('{', q);
+      if (b == std::string::npos)
+         return false;
+      r = pos;
+      while (r > 0 && isspace((unsigned char)src[r - 1])) r--;
+      e = r;
+      while (r > 0 && is_ident_char(src[r - 1])) r--;
+      *name_pos = pos;
+      *ret = src.substr(r, e - r);
+      *params = src.substr(open + 1, close - open - 1);
+      *semantic = src.substr(q, b - q);
+      return true;
+   }
+   return false;
+}
+
+static bool find_ps_main(const std::string &src, size_t *name_pos, std::string *ret, std::string *params,
+   std::string *semantic)
+{
+   return find_entry(src, "ps_main", name_pos, ret, params, semantic);
+}
+
+static std::vector<ICBM_PS_PARAM> split_params(const std::string &params)
+{
+   std::vector<ICBM_PS_PARAM> out;
+   size_t st = 0;
+
+   while (st <= params.size()) {
+      size_t comma = params.find(',', st);
+      ICBM_PS_PARAM p;
+      std::string decl;
+      size_t colon, a, b, k;
+      p.text = trim(params.substr(st, comma == std::string::npos ? std::string::npos : comma - st));
+      decl = p.text;
+      colon = decl.find(':');
+      if (colon != std::string::npos) {
+         p.semantic = trim(decl.substr(colon + 1));
+         for (k = 0; k < p.semantic.size(); k++)
+            p.semantic[k] = (char)toupper((unsigned char)p.semantic[k]);
+         decl = decl.substr(0, colon);
+      }
+      b = decl.size();
+      while (b > 0 && !is_ident_char(decl[b - 1])) b--;
+      a = b;
+      while (a > 0 && is_ident_char(decl[a - 1])) a--;
+      p.name = decl.substr(a, b - a);
+      p.type = trim(decl.substr(0, a));
+      /* drop in / uniform qualifiers from the type */
+      if (p.type.compare(0, 3, "in ") == 0)
+         p.type = trim(p.type.substr(3));
+      if (!p.text.empty() && p.name != "void")
+         out.push_back(p);
+      if (comma == std::string::npos)
+         break;
+      st = comma + 1;
+   }
+   return out;
+}
+
+/* The member of `type` (a struct in src) with a position semantic, "" if none. */
+static std::string position_member(const std::string &src, const std::string &type)
+{
+   size_t sp = src.find("struct " + type), sb, se, st;
+   if (sp == std::string::npos)
+      return "";
+   sb = src.find('{', sp);
+   se = sb == std::string::npos ? sb : src.find('}', sb);
+   if (se == std::string::npos)
+      return "";
+   st = sb + 1;
+   while (st < se) {
+      size_t semi = src.find(';', st);
+      std::vector<ICBM_PS_PARAM> m;
+      if (semi == std::string::npos || semi > se)
+         break;
+      m = split_params(src.substr(st, semi - st));
+      st = semi + 1;
+      if (m.size() == 1 && (m[0].semantic == "POSITION" || m[0].semantic == "POSITION0" || m[0].semantic == "SV_POSITION"))
+         return m[0].name;
+   }
+   return "";
+}
+
+/* D3D9's VPOS is the pixel's top-left corner; in compatibility mode it is
+ * SV_Position (the pixel's centre), and a ps_main that also takes the vertex
+ * output struct with its POSITION has SV_Position twice (error X4574;
+ * D3D9's compiler dropped POSITION from a pixel shader's inputs). So the pixel
+ * stage is compiled from the source with ps_main renamed, called from a new
+ * ps_main without the VPOS parameter that passes the position less half a
+ * pixel: the struct's own, or an SV_Position input of its own. */
+static bool vpos_fix(const std::string &src, std::string *out)
+{
+   size_t name_pos;
+   std::string ret, params, semantic, newparams, args, pos_expr, vpos_type;
+   std::vector<ICBM_PS_PARAM> p;
+   size_t i;
+   int vpos = -1;
+
+   if (!find_ps_main(src, &name_pos, &ret, &params, &semantic))
+      return false;
+   p = split_params(params);
+   for (i = 0; i < p.size(); i++) {
+      if (p[i].semantic == "VPOS")
+         vpos = (int)i;
+   }
+   if (vpos < 0)
+      return false;
+   for (i = 0; i < p.size() && pos_expr.empty(); i++) {
+      std::string member;
+      if ((int)i == vpos)
+         continue;
+      if (p[i].semantic == "POSITION" || p[i].semantic == "POSITION0" || p[i].semantic == "SV_POSITION")
+         pos_expr = p[i].name;
+      else {
+         member = position_member(src, p[i].type);
+         if (!member.empty())
+            pos_expr = p[i].name + "." + member;
+      }
+   }
+   for (i = 0; i < p.size(); i++) {
+      if ((int)i == vpos)
+         continue;
+      if (!newparams.empty())
+         newparams += ", ";
+      newparams += p[i].text;
+   }
+   if (pos_expr.empty()) {
+      if (!newparams.empty())
+         newparams += ", ";
+      newparams += "float4 icbm_pos : SV_Position";
+      pos_expr = "icbm_pos";
+   }
+   vpos_type = p[vpos].type;
+   for (i = 0; i < p.size(); i++) {
+      if (i)
+         args += ", ";
+      if ((int)i == vpos) {
+         if (vpos_type == "float4" || vpos_type == "half4")
+            args += "float4(" + pos_expr + ".xy - 0.5, " + pos_expr + ".zw)";
+         else
+            args += "(" + pos_expr + ".xy - 0.5)";
+      }
+      else {
+         args += p[i].name;
+      }
+   }
+   *out = src.substr(0, name_pos) + "icbm_vpos_ps_main" + src.substr(name_pos + 7) +
+      "\n" + ret + " ps_main(" + newparams + ") " + semantic + "\n{\n"
+      "   return icbm_vpos_ps_main(" + args + ");\n"
+      "}\n";
+   return true;
+}
+
+
+/* ---- linkage by semantic ------------------------------------------- */
+
+/* Direct3D 9 joined the vertex stage's outputs to the pixel stage's inputs
+ * by semantic; Direct3D 11 needs them in the same registers. flat_range_f's
+ * PS_INPUT (TEXCOORD0 alone) against flat_range_v's VS_OUTPUT (POSITION0,
+ * TEXCOORD0): TEXCOORD0 in another register, the draw refused. When the
+ * reflected signatures do not line up, the pixel stage is compiled with
+ * ps_main renamed, called from a new ps_main that takes the vertex stage's
+ * output struct itself and fills the pixel stage's inputs from it by
+ * semantic (vectors cut or padded with 0, inputs it lacks 0). */
+
+static std::string norm_semantic(const std::string &s)
+{
+   std::string n = s;
+   size_t k;
+   for (k = 0; k < n.size(); k++)
+      n[k] = (char)toupper((unsigned char)n[k]);
+   if (n == "POSITION" || n == "POSITION0" || n == "SV_POSITION" || n == "SV_POSITION0")
+      return "SV_POSITION0";
+   if (!n.empty() && !isdigit((unsigned char)n[n.size() - 1]))
+      n += "0";
+   return n;
+}
+
+static std::vector<ICBM_PS_PARAM> struct_members(const std::string &src, const std::string &type)
+{
+   std::vector<ICBM_PS_PARAM> out;
+   size_t sp = 0, sb, se, st;
+
+   /* "struct TYPE" as a whole word */
+   for (;;) {
+      sp = src.find("struct " + type, sp);
+      if (sp == std::string::npos)
+         return out;
+      if (sp + 7 + type.size() >= src.size() || !is_ident_char(src[sp + 7 + type.size()]))
+         break;
+      sp++;
+   }
+   sb = src.find('{', sp);
+   se = sb == std::string::npos ? sb : src.find('}', sb);
+   if (se == std::string::npos)
+      return out;
+   st = sb + 1;
+   while (st < se) {
+      size_t semi = src.find(';', st);
+      std::vector<ICBM_PS_PARAM> m;
+      std::string decl;
+      size_t cm;
+      if (semi == std::string::npos || semi > se)
+         break;
+      decl = src.substr(st, semi - st);
+      st = semi + 1;
+      /* drop // comments before the member */
+      while ((cm = decl.find("//")) != std::string::npos) {
+         size_t nl = decl.find('\n', cm);
+         decl.erase(cm, nl == std::string::npos ? std::string::npos : nl - cm);
+      }
+      m = split_params(decl);
+      if (m.size() == 1 && !m[0].semantic.empty())
+         out.push_back(m[0]);
+   }
+   return out;
+}
+
+static int type_size(const std::string &t)
+{
+   char c = t.empty() ? 0 : t[t.size() - 1];
+   return (c >= '1' && c <= '4') ? c - '0' : 1;
+}
+
+static std::string convert_value(const std::string &expr, int from_n, const std::string &to_type, int to_n)
+{
+   static const char *swz[] = { "", ".x", ".xy", ".xyz", "" };
+   std::string r;
+   int k;
+   if (to_n <= from_n)
+      return to_n == from_n ? expr : expr + swz[to_n];
+   r = to_type + "(" + expr;
+   for (k = from_n; k < to_n; k++)
+      r += ", 0";
+   return r + ")";
+}
+
+static const ICBM_PS_PARAM *member_by_semantic(const std::vector<ICBM_PS_PARAM> &m, const std::string &semantic)
+{
+   std::string n = norm_semantic(semantic);
+   size_t i;
+   for (i = 0; i < m.size(); i++) {
+      if (norm_semantic(m[i].semantic) == n)
+         return &m[i];
+   }
+   return NULL;
+}
+
+static bool link_fix(const std::string &src, std::string *out)
+{
+   size_t vpos, ppos, i, k;
+   std::string vret, vparams, vsem, pret, pparams, psem, body, args;
+   std::vector<ICBM_PS_PARAM> vout, p;
+
+   if (!find_entry(src, "vs_main", &vpos, &vret, &vparams, &vsem))
+      return false;
+   vout = struct_members(src, vret);
+   if (vout.empty() || !find_ps_main(src, &ppos, &pret, &pparams, &psem))
+      return false;
+   p = split_params(pparams);
+   for (i = 0; i < p.size(); i++) {
+      std::vector<ICBM_PS_PARAM> m;
+      char local[32];
+      if (i)
+         args += ", ";
+      if (p[i].type == vret) {
+         args += "icbm_vs_out";
+         continue;
+      }
+      m = p[i].semantic.empty() ? struct_members(src, p[i].type) : std::vector<ICBM_PS_PARAM>();
+      if (!m.empty()) {
+         snprintf(local, sizeof local, "icbm_in%d", (int)i);
+         body += "   " + p[i].type + " " + local + " = (" + p[i].type + ")0;\n";
+         for (k = 0; k < m.size(); k++) {
+            const ICBM_PS_PARAM *v = member_by_semantic(vout, m[k].semantic);
+            if (v)
+               body += "   " + std::string(local) + "." + m[k].name + " = " +
+                  convert_value("icbm_vs_out." + v->name, type_size(v->type), m[k].type, type_size(m[k].type)) + ";\n";
+         }
+         args += local;
+      }
+      else {
+         const ICBM_PS_PARAM *v = member_by_semantic(vout, p[i].semantic);
+         if (v)
+            args += convert_value("icbm_vs_out." + v->name, type_size(v->type), p[i].type, type_size(p[i].type));
+         else
+            args += "(" + p[i].type + ")0";
+      }
+   }
+   *out = src.substr(0, ppos) + "icbm_link_ps_main" + src.substr(ppos + 7) +
+      "\n" + pret + " ps_main(" + vret + " icbm_vs_out) " + psem + "\n{\n" + body +
+      "   return icbm_link_ps_main(" + args + ");\n"
+      "}\n";
+   return true;
+}
+
+/* The pixel stage reads an input the vertex stage does not write in the
+ * same register. */
+static bool linkage_mismatch(ID3DBlob *vcode, ID3DBlob *pcode)
+{
+   ID3D11ShaderReflection *vr = NULL, *pr = NULL;
+   D3D11_SHADER_DESC vd, pd;
+   bool bad = false;
+   UINT i, j;
+
+   if (FAILED(reflect_fn(vcode->GetBufferPointer(), vcode->GetBufferSize(), icbm_iid_reflection, (void **)&vr)))
+      return false;
+   if (FAILED(reflect_fn(pcode->GetBufferPointer(), pcode->GetBufferSize(), icbm_iid_reflection, (void **)&pr))) {
+      vr->Release();
+      return false;
+   }
+   vr->GetDesc(&vd);
+   pr->GetDesc(&pd);
+   for (i = 0; i < pd.InputParameters && !bad; i++) {
+      D3D11_SIGNATURE_PARAMETER_DESC in;
+      bool found = false;
+      pr->GetInputParameterDesc(i, &in);
+      if (in.SystemValueType != D3D_NAME_UNDEFINED)
+         continue;
+      for (j = 0; j < vd.OutputParameters; j++) {
+         D3D11_SIGNATURE_PARAMETER_DESC o;
+         vr->GetOutputParameterDesc(j, &o);
+         if (_stricmp(o.SemanticName, in.SemanticName) == 0 && o.SemanticIndex == in.SemanticIndex) {
+            found = true;
+            if (o.Register != in.Register)
+               bad = true;
+         }
+      }
+      if (!found)
+         bad = true;
+   }
+   vr->Release();
+   pr->Release();
+   return bad;
 }
 
 
@@ -641,7 +1036,6 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
    std::string def_p = al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_PIXEL_SHADER);
    std::string vs_full, ps_full;
    ID3DBlob *vcode = NULL, *pcode = NULL;
-   int st;
 
    if (vsrc.empty() && psrc.empty()) {
       set_log(shader, "No shader source");
@@ -669,6 +1063,11 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
    vcode = compile(s, vs_full, "vs_main", vs_target(d));
    if (!vcode)
       return false;
+   if (ps_full.find("VPOS") != std::string::npos) {
+      std::string fixed;
+      if (vpos_fix(ps_full, &fixed))
+         ps_full = fixed;
+   }
    pcode = compile(s, ps_full, "ps_main", ps_target(d));
    if (!pcode && psrc.empty()) {
       /* the user's VS_OUTPUT does not suit the default pixel shader */
@@ -677,6 +1076,20 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
    if (!pcode) {
       vcode->Release();
       return false;
+   }
+   if (!vsrc.empty() && !psrc.empty() && linkage_mismatch(vcode, pcode)) {
+      std::string fixed;
+      if (link_fix(ps_full, &fixed)) {
+         ID3DBlob *again = compile(s, fixed, "ps_main", ps_target(d));
+         if (again) {
+            pcode->Release();
+            pcode = again;
+            ps_full = fixed;
+         }
+      }
+      else {
+         ALLEGRO_WARN("vertex and pixel stages do not line up, and ps_main could not be wrapped\n");
+      }
    }
 
    if (FAILED(d->dev->CreateVertexShader(vcode->GetBufferPointer(), vcode->GetBufferSize(), NULL, &s->vs)) ||
@@ -714,37 +1127,57 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
          }
       }
    }
-   for (st = 0; st < 2; st++) {
-      s->tex_slot[st] = find_tex_slot(s, ALLEGRO_SHADER_VAR_TEX, st);
-      if (s->tex_slot[st] < 0 && st == 1) {
-         /* a shader that names its texture otherwise samples slot 0 */
-         size_t i;
-         for (i = 0; i < s->res->size(); i++) {
-            if ((*s->res)[i].stage == 1 && (*s->res)[i].type == D3D_SIT_TEXTURE && (*s->res)[i].slot == 0)
-               s->tex_slot[st] = 0;
+   /* the textures by name, their texture and sampler slots per stage */
+   s->bindings->clear();
+   s->bind_names->clear();
+   s->user_bmp->clear();
+   {
+      size_t i, k;
+      for (i = 0; i < s->res->size(); i++) {
+         ICBM_D3D11_RES &r = (*s->res)[i];
+         int ni = -1;
+         ICBM_D3D11_BINDING *bd = NULL;
+         for (k = 0; k < s->bind_names->size(); k++) {
+            if ((*s->bind_names)[k] == r.name)
+               ni = (int)k;
          }
-      }
-      {
-         /* which sampler_state block each sampler slot is */
-         size_t i, k;
-         for (k = 0; k < ICBM_D3D11_MAX_TEX; k++)
-            s->smp_info[st][k] = -1;
-         for (i = 0; i < s->res->size(); i++) {
-            ICBM_D3D11_RES &r = (*s->res)[i];
-            if (r.stage != st || r.type != D3D_SIT_SAMPLER)
-               continue;
+         if (ni < 0) {
+            ni = (int)s->bind_names->size();
+            s->bind_names->push_back(r.name);
+            s->user_bmp->push_back(NULL);
+         }
+         for (k = 0; k < s->bindings->size(); k++) {
+            if ((*s->bindings)[k].stage == r.stage && (*s->bindings)[k].name == ni)
+               bd = &(*s->bindings)[k];
+         }
+         if (!bd) {
+            ICBM_D3D11_BINDING nb;
+            nb.stage = r.stage;
+            nb.name = ni;
+            nb.tex_slot = nb.smp_slot = nb.info = -1;
             for (k = 0; k < s->samplers->size(); k++) {
                if ((*s->samplers)[k].sampler == r.name)
-                  s->smp_info[st][r.slot] = (int)k;
+                  nb.info = (int)k;
             }
+            s->bindings->push_back(nb);
+            bd = &s->bindings->back();
          }
+         if (r.type == D3D_SIT_TEXTURE)
+            bd->tex_slot = (int)r.slot;
+         else
+            bd->smp_slot = (int)r.slot;
       }
-      s->max_slot[st] = s->tex_slot[st];
-      {
-         size_t i;
-         for (i = 0; i < s->res->size(); i++) {
-            if ((*s->res)[i].stage == st && (int)(*s->res)[i].slot > s->max_slot[st])
-               s->max_slot[st] = (int)(*s->res)[i].slot;
+      s->drawn = resolve_name(s, ALLEGRO_SHADER_VAR_TEX);
+      s->drawn_guess = false;
+      if (s->drawn < 0) {
+         /* no al_tex: Direct3D 9 put the drawn bitmap in stage 0, which the
+          * effect's own texture of sampler register 0 took over */
+         for (k = 0; k < s->bindings->size(); k++) {
+            ICBM_D3D11_BINDING &bd2 = (*s->bindings)[k];
+            if (bd2.stage == 1 && (bd2.smp_slot == 0 || (bd2.smp_slot < 0 && bd2.tex_slot == 0))) {
+               s->drawn = bd2.name;
+               s->drawn_guess = true;
+            }
          }
       }
    }
@@ -800,6 +1233,9 @@ static void d3d11_destroy_shader(ALLEGRO_SHADER *shader)
    delete s->vars;
    delete s->res;
    delete s->samplers;
+   delete s->bindings;
+   delete s->bind_names;
+   delete s->user_bmp;
    delete s->ps_src;
    delete s->layouts;
    al_free(s);
@@ -868,24 +1304,22 @@ static bool d3d11_set_shader_sampler(ALLEGRO_SHADER *shader, const char *name, A
 {
    ALLEGRO_SHADER_D3D11 *s = (ALLEGRO_SHADER_D3D11 *)shader;
    bool found = false;
-   int st;
 
    if (bitmap && (al_get_bitmap_flags(bitmap) & ALLEGRO_MEMORY_BITMAP)) {
       ALLEGRO_WARN("Cannot use memory bitmap for sampler\n");
       return false;
    }
-   flush_if_current(s);
-   for (st = 0; st < 2; st++) {
-      int slot = find_tex_slot(s, name, st);
-      if (slot >= 0) {
-         s->user_tex[st][slot] = bitmap;
+   {
+      int ni = resolve_name(s, name);
+      if (ni >= 0) {
+         flush_if_current(s);
+         (*s->user_bmp)[ni] = bitmap;
          found = true;
       }
    }
-   if (!found && unit >= 0 && unit < ICBM_D3D11_MAX_TEX) {
-      s->user_tex[1][unit] = bitmap;
-      found = true;
-   }
+   /* a name the shader does not have binds nothing (D3D9's effect ignored it;
+    * the game sets its samplers on whatever shader is current) */
+   (void)unit;
    return found;
 }
 
@@ -981,7 +1415,7 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
    ALLEGRO_DISPLAY *disp = (ALLEGRO_DISPLAY *)d;
    int use_tex = texture ? 1 : 0;
    int use_tex_matrix = tex_matrix ? 1 : 0;
-   int st, slot;
+   int st;
    size_t i;
 
    set_std_var(s, ICBM_D3D11_SV_PROJVIEW, disp->projview_transform.m, 64);
@@ -1048,27 +1482,33 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
          }
       }
 
-      for (slot = 0; slot <= s->max_slot[st]; slot++) {
-         ALLEGRO_BITMAP *b = s->user_tex[st][slot];
-         ID3D11ShaderResourceView *srv;
-         ID3D11SamplerState *smp;
-         if (slot == s->tex_slot[st] && texture)
+      for (i = 0; i < s->bindings->size(); i++) {
+         ICBM_D3D11_BINDING &bd = (*s->bindings)[i];
+         ALLEGRO_BITMAP *b;
+         if (bd.stage != st)
+            continue;
+         b = (*s->user_bmp)[bd.name];
+         if (bd.name == s->drawn && texture && !(s->drawn_guess && b))
             b = texture;
-         srv = srv_of(d, b);
-         smp = _al_d3d11_sampler_for(d, b, s->smp_info[st][slot] >= 0 ? &(*s->samplers)[s->smp_info[st][slot]] : NULL);
-         if (d->cur_srv[st][slot] != srv) {
-            if (st == 0)
-               d->ctx->VSSetShaderResources(slot, 1, &srv);
-            else
-               d->ctx->PSSetShaderResources(slot, 1, &srv);
-            d->cur_srv[st][slot] = srv;
+         if (bd.tex_slot >= 0) {
+            ID3D11ShaderResourceView *srv = srv_of(d, b);
+            if (d->cur_srv[st][bd.tex_slot] != srv) {
+               if (st == 0)
+                  d->ctx->VSSetShaderResources(bd.tex_slot, 1, &srv);
+               else
+                  d->ctx->PSSetShaderResources(bd.tex_slot, 1, &srv);
+               d->cur_srv[st][bd.tex_slot] = srv;
+            }
          }
-         if (d->cur_smp[st][slot] != smp) {
-            if (st == 0)
-               d->ctx->VSSetSamplers(slot, 1, &smp);
-            else
-               d->ctx->PSSetSamplers(slot, 1, &smp);
-            d->cur_smp[st][slot] = smp;
+         if (bd.smp_slot >= 0) {
+            ID3D11SamplerState *smp = _al_d3d11_sampler_for(d, b, bd.info >= 0 ? &(*s->samplers)[bd.info] : NULL);
+            if (d->cur_smp[st][bd.smp_slot] != smp) {
+               if (st == 0)
+                  d->ctx->VSSetSamplers(bd.smp_slot, 1, &smp);
+               else
+                  d->ctx->PSSetSamplers(bd.smp_slot, 1, &smp);
+               d->cur_smp[st][bd.smp_slot] = smp;
+            }
          }
       }
    }

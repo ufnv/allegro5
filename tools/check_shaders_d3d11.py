@@ -1,4 +1,5 @@
-# check_shaders_d3d11.py [shaders\HLSL dir]: compiles ICBM's HLSL shader pairs the way the Allegro Direct3D 11 driver does
+# check_shaders_d3d11.py [shaders\HLSL dir] [list file for the self-test's ICBM_SELFTEST_SHADERS]:
+# compiles ICBM's HLSL shader pairs the way the Allegro Direct3D 11 driver does
 # (d3d11_shader_icbm.cpp): vertex source + "#line 1" + pixel source, vs_main /
 # ps_main for shader model 5 in D3D9 compatibility mode, row-major matrices;
 # then the alpha test's wrapped pixel stage. Also lists the sampler_state
@@ -25,7 +26,12 @@ PAIRS = [
     ("border_edges_dimmable_simple", "ext_vertex_border_edges_dimmable", ""),
     ("border_edges_split", "ext_vertex_border_edges_plain", ""),
     ("border_edges_split", "ext_vertex_border_edges_split", ""), ("laser_f", "laser_v", ""),
-    ("CompressedMesh_f", "CompressedMesh_v", ""),
+    ("CompressedMesh_f", "CompressedMesh_v", ""), ("shadow_obj_f_s", "city_shadow_v", ""),
+    # InitShaderExt (graph/Vertex.cpp): the pixel shader with std_vertex, or ext_vertex
+    ("null", "ext_vertex", ""), ("color_black", "std_vertex", ""), ("multiplier", "std_vertex", ""),
+    ("icon_tint", "std_vertex", ""), ("silhouette", "std_vertex", ""), ("simple_silhouette", "std_vertex", ""),
+    ("silhouette_vc", "std_vertex", ""), ("cutter", "std_vertex", ""), ("map_extender", "std_vertex", ""),
+    ("grayscale", "std_vertex", ""),
 ]
 
 d = ctypes.WinDLL("d3dcompiler_47.dll")
@@ -112,6 +118,13 @@ def alpha_wrapper(src):
                 "   if (!icbm_ok) discard;\n   return icbm_c;\n}\n")
 
 bad = 0
+# the list for the self-test (ICBM_SELFTEST_SHADERS): pixel file TAB vertex file TAB defines
+LIST = sys.argv[2] if len(sys.argv) > 2 else None
+if LIST:
+    with open(LIST, "w") as out:
+        for f, v, defines in PAIRS:
+            out.write(os.path.join(HLSL, f + ".hlsl") + chr(9) + os.path.join(HLSL, v + ".hlsl") + chr(9) +
+                      defines.replace(chr(10), chr(92) + "n") + chr(10))
 for f, v, defines in PAIRS:
     if not (os.path.exists(os.path.join(HLSL, v + ".hlsl")) and os.path.exists(os.path.join(HLSL, f + ".hlsl"))):
         print("%-4s %-62s %s" % ("--", "%s + %s" % (v, f), "file missing (the game cannot load it on D3D9 either)"))
@@ -122,6 +135,9 @@ for f, v, defines in PAIRS:
     tag = "%s + %s%s" % (v, f, " (+defines)" if defines else "")
     hv, ev = compile_(full, "vs_main", "vs_5_0")
     hp, ep = compile_(full, "ps_main", "ps_5_0")
+    if "VPOS" in full:
+        print("%-4s %-62s %s" % ("--", tag, "VPOS: the driver rewrites ps_main, check with the self-test (ICBM_SELFTEST_SHADERS)"))
+        continue
     w = alpha_wrapper(full)
     if w is None or w.startswith("RET:"):
         alpha = "alpha wrapper: " + ("no ps_main definition" if w is None else "returns " + w[4:])

@@ -1221,6 +1221,19 @@ static bool create_device(ALLEGRO_DISPLAY_D3D11 *d)
       return false;
    }
    ALLEGRO_INFO("Direct3D 11 device, feature level %x\n", (unsigned)d->level);
+   /* The immediate context is not thread-safe; Direct3D 9 took locks and
+    * uploads from any thread (ICBM fills its map tiles from worker threads),
+    * so the context takes its calls in turn. */
+   {
+      ID3D10Multithread *mt = NULL;
+      if (SUCCEEDED(d->ctx->QueryInterface(__uuidof(ID3D10Multithread), (void **)&mt)) && mt) {
+         mt->SetMultithreadProtected(TRUE);
+         mt->Release();
+      }
+      else {
+         ALLEGRO_WARN("no ID3D10Multithread: locks from other threads are not safe\n");
+      }
+   }
    return true;
 }
 

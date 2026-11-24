@@ -115,6 +115,18 @@ struct ICBM_D3D11_SAMPLER_INFO
    int min, mag, mip;          /* 0 point, 1 linear; mip 2 = none */
 };
 
+/* One texture name in one stage: compatibility mode gives a D3D9 sampler
+ * (sampler2D s) a texture and a sampler of that name, numbered apart (in
+ * water_effect_f the texture of NoiseSampler is t1, its sampler s0). */
+struct ICBM_D3D11_BINDING
+{
+   int stage;
+   int name;       /* index into bind_names */
+   int tex_slot;   /* -1 none */
+   int smp_slot;   /* -1 none */
+   int info;       /* index into samplers (its sampler_state), -1 none */
+};
+
 struct ICBM_D3D11_LAYOUT
 {
    const ALLEGRO_VERTEX_DECL *decl;
@@ -135,7 +147,13 @@ typedef struct ALLEGRO_SHADER_D3D11
    std::vector<ICBM_D3D11_RES> *res;
    /* D3D9 effects syntax: the sampler_state blocks */
    std::vector<ICBM_D3D11_SAMPLER_INFO> *samplers;
-   int smp_info[2][ICBM_D3D11_MAX_TEX];  /* index into samplers per stage and slot, -1 none */
+   /* textures by name: bind_names (the sampler's name in D3D9 syntax), the
+    * bitmap set for each (al_set_shader_sampler), their slots per stage */
+   std::vector<ICBM_D3D11_BINDING> *bindings;
+   std::vector<std::string> *bind_names;
+   std::vector<ALLEGRO_BITMAP *> *user_bmp;
+   int drawn;          /* bind_names index of al_tex (the drawn bitmap), -1 none */
+   bool drawn_guess;   /* no al_tex: the sampler in slot 0 (D3D9's stage 0), unless the shader's own texture is set */
    /* the alpha test (d3d11_shader_icbm.cpp): the pixel stage again, ps_main
     * wrapped to discard what fails the test; made at its first use */
    std::string *ps_src;
@@ -143,9 +161,6 @@ typedef struct ALLEGRO_SHADER_D3D11
    int ps_alpha_state;   /* 0 not tried, 1 made, -1 cannot be made */
    std::vector<ICBM_D3D11_LAYOUT> *layouts;
    /* Textures set with al_set_shader_sampler, by stage and slot. */
-   ALLEGRO_BITMAP *user_tex[2][ICBM_D3D11_MAX_TEX];
-   int tex_slot[2];    /* slot of al_tex (the drawn bitmap) per stage, -1 none */
-   int max_slot[2];    /* highest texture/sampler slot per stage, -1 none */
    /* the driver's per-draw uniforms (ICBM_D3D11_SV_*): index in vars per stage, -1 none */
    int std_var[7][2];
 } ALLEGRO_SHADER_D3D11;
@@ -257,6 +272,14 @@ ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITM
    const ICBM_D3D11_SAMPLER_INFO *ov);
 void _al_d3d11_apply_scissor(ALLEGRO_DISPLAY_D3D11 *d);
 bool _al_d3d11_is_d3d11_display(ALLEGRO_DISPLAY *display);
+
+/* Flushes the display's vertex cache only on a thread that has the display
+ * current (the one drawing): a lock on a worker thread must not touch it. */
+static inline void _al_d3d11_flush_if_current(ALLEGRO_DISPLAY_D3D11 *d)
+{
+   if (al_get_current_display() == (ALLEGRO_DISPLAY *)d)
+      _al_d3d11_flush(d);
+}
 
 /* d3d11_bmp_icbm.cpp */
 ALLEGRO_BITMAP *_al_d3d11_create_bitmap(ALLEGRO_DISPLAY *d, int w, int h, int format, int flags);
