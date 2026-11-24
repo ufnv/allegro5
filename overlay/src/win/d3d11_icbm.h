@@ -133,6 +133,16 @@ typedef struct ALLEGRO_SHADER_D3D11
    int std_var[7][2];
 } ALLEGRO_SHADER_D3D11;
 
+/* What the monitor showing the window can do (as ICBM_HDR_MONITOR). */
+struct ICBM_D3D11_MONITOR
+{
+   HMONITOR monitor;
+   bool hdr;           /* Windows HDR is on for it */
+   float sdr_white;    /* nits */
+   float max_nits;
+   bool max_reported;  /* max_nits is the monitor's own, not the 1000 guess */
+};
+
 struct ICBM_D3D11_BLEND_KEY
 {
    int op, src, dst, aop, asrc, adst, mask;
@@ -196,6 +206,27 @@ typedef struct ALLEGRO_DISPLAY_D3D11
    ID3D11ShaderResourceView *cur_srv[2][ICBM_D3D11_MAX_TEX];
    ID3D11SamplerState *cur_smp[2][ICBM_D3D11_MAX_TEX];
    bool zero_bound;
+
+   /* HDR (d3d11_hdr_icbm.cpp): the backbuffer bitmap is an FP16 texture,
+    * the swap chain FP16 (scRGB) or 10-bit (HDR10) */
+   int hdr_requested;              /* mode asked for at creation */
+   int hdr_mode;                   /* ALLEGRO_HDR_SCRGB / _HDR10 while on, else OFF */
+   bool hdr_shown;                 /* HDR output now (else SDR) */
+   volatile bool hdr_enabled;      /* al_set_display_hdr_enabled() */
+   float hdr_user_white, hdr_user_max;  /* al_set_display_hdr_levels(), 0 = the monitor's */
+   float hdr_levels[4];            /* sdr_white, max_nits, knee, hdr10: the output shader's */
+   bool hdr_levels_dirty;
+   ICBM_D3D11_MONITOR hdr_cur;     /* drawing thread's copy */
+   ICBM_D3D11_MONITOR hdr_output;  /* the window thread's checks, under hdr_cs */
+   volatile bool hdr_output_changed;
+   volatile bool hdr_check_requested;
+   double hdr_last_check, hdr_recheck_at;  /* window thread */
+   CRITICAL_SECTION hdr_cs;
+   bool hdr_cs_ready;
+   ID3D11RenderTargetView *sc_rtv;  /* the swap chain's buffer */
+   ID3D11VertexShader *hdr_vs;
+   ID3D11PixelShader *hdr_ps;
+   ID3D11Buffer *hdr_cb;
 } ALLEGRO_DISPLAY_D3D11;
 
 /* d3d11_disp_icbm.cpp */
@@ -245,6 +276,26 @@ static inline void _al_d3d11_forget_bindings(ALLEGRO_DISPLAY_D3D11 *d)
    d->cur_blend = NULL;
    d->cur_depth = NULL;
 }
+
+/* d3d11_hdr_icbm.cpp */
+int _al_d3d11_hdr_requested(void);
+DXGI_FORMAT _al_d3d11_hdr_swap_format(int mode);
+bool _al_d3d11_hdr_setup(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_hdr_release(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_hdr_destroy(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_hdr_output(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_hdr_window_thread(ALLEGRO_DISPLAY_D3D11 *d);
+/* for d3d_hdr_icbm.inc: the HDR API on a Direct3D 11 display */
+void _al_d3d11_hdr_window_message(ALLEGRO_DISPLAY *display, UINT message);
+int _al_d3d11_hdr_mode(ALLEGRO_DISPLAY *display);
+void _al_d3d11_hdr_set_enabled(ALLEGRO_DISPLAY *display, bool enabled);
+void _al_d3d11_hdr_get_levels(ALLEGRO_DISPLAY *display, float *sdr_white_nits, float *max_nits);
+void _al_d3d11_hdr_set_levels(ALLEGRO_DISPLAY *display, float sdr_white_nits, float max_nits);
+/* from d3d_hdr_icbm.inc: the Direct3D 9 path's mode request, monitor query and output shader */
+int _al_icbm_hdr_new_mode(void);
+bool _al_icbm_hdr_any_monitor(void);
+bool _al_icbm_hdr_query(HMONITOR monitor, bool *hdr, float *sdr_white, float *max_nits, bool *max_reported);
+const char *_al_icbm_hdr_output_shader(void);
 
 /* d3d11_shader_icbm.cpp */
 ALLEGRO_SHADER *_al_create_shader_d3d11(ALLEGRO_SHADER_PLATFORM platform);

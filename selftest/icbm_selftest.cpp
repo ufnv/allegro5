@@ -684,6 +684,188 @@ static void test_hdr(void)
    }
 }
 
+/* topic 22: HDR on the Direct3D 11 driver - an FP16 backbuffer bitmap
+ * (ABGR_F32 for Allegro), an FP16 or HDR10 swap chain, the output pass at
+ * the flip; the same API and levels as the Direct3D 9 path. */
+static float bb_red(ALLEGRO_DISPLAY *d)
+{
+   return al_get_pixel(al_get_backbuffer(d), 10, 10).r;
+}
+
+static void test_d3d11_hdr(void)
+{
+   printf("\n===== Direct3D 11 display with HDR =====\n");
+   /* reference: can this session read the screen at all (an SDR display)?
+    * Not with the monitor asleep (SMALL-TESTER reads black then): the screen
+    * checks are info lines. */
+   bool screen_ok = false;
+#define SCREEN_CHECK(cond, ...) do { if (screen_ok) { CHECK(cond, __VA_ARGS__); } \
+   else { printf("  info (screen not readable) "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+   {
+      int rr, rg, rb;
+      al_set_new_display_d3d11(true);
+      al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED);
+      ALLEGRO_DISPLAY *ref = al_create_display(320, 200);
+      if (ref) {
+         hdr_show(ref, al_map_rgb(255, 0, 0));
+         screen_pixel(ref, &rr, &rg, &rb);
+         screen_ok = rr > 150 && rg < 100 && rb < 100;
+         printf("  info reference, an SDR Direct3D 11 display showing red: screen pixel %d,%d,%d\n", rr, rg, rb);
+         al_destroy_display(ref);
+      }
+   }
+   al_set_new_display_d3d11(true);
+   al_set_new_display_hdr(ALLEGRO_HDR_SCRGB);
+   al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED | ALLEGRO_RESIZABLE);
+   ALLEGRO_DISPLAY *d = al_create_display(320, 200);
+   al_set_new_display_hdr(ALLEGRO_HDR_OFF);
+   al_set_new_display_d3d11(false);
+   CHECK(d && al_get_display_d3d11(d), "Direct3D 11 display created");
+   if (!d) return;
+   int mode = al_get_display_hdr(d);
+   CHECK(mode == ALLEGRO_HDR_SCRGB, "HDR active in scRGB (mode %d)", mode);
+   if (mode == ALLEGRO_HDR_OFF) {
+      al_destroy_display(d);
+      return;
+   }
+   float white, peak, white2, peak2;
+   al_get_display_hdr_levels(d, &white, &peak);
+   CHECK(white > 0 && peak >= white, "levels: SDR white %.0f nits, peak %.0f nits", white, peak);
+   bool windows_hdr = peak > white;
+   if (!windows_hdr)
+      printf("  info Windows HDR off for this monitor: SDR output; the checks of Windows HDR on are skipped\n");
+   al_set_display_hdr_levels(d, 0, 1000);
+   al_get_display_hdr_levels(d, &white2, &peak2);
+   if (windows_hdr)
+      CHECK(white2 == white && peak2 == 1000, "levels can be overridden (peak %.0f)", peak2);
+
+   ALLEGRO_BITMAP *bb = al_get_backbuffer(d);
+   CHECK(al_get_bitmap_format(bb) == ALLEGRO_PIXEL_FORMAT_ABGR_F32 && al_get_bitmap_width(bb) == 320,
+      "backbuffer bitmap is FP16 (format %d, ABGR_F32 for Allegro)", al_get_bitmap_format(bb));
+   ALLEGRO_BITMAP *nb = al_create_bitmap(8, 8);
+   CHECK(nb && al_get_bitmap_format(nb) != ALLEGRO_PIXEL_FORMAT_ABGR_F32,
+      "a new bitmap stays SDR (format %d, display format %d)", nb ? al_get_bitmap_format(nb) : -1, al_get_display_format(d));
+   al_destroy_bitmap(nb);
+
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgba_f(0.75f, 0.75f, 0.75f, 1));
+   al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_ONE);
+   hdr_fill(al_map_rgba_f(1, 1, 1, 1));
+   hdr_fill(al_map_rgba_f(1, 1, 1, 1));
+   float r = bb_red(d);
+   CHECK(fabsf(r - 2.75f) < 0.01f, "additive blending goes past 1.0 (%.3f, expected 2.75)", r);
+   al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_ZERO);
+   al_clear_to_color(al_map_rgba_f(0.25f, 0.25f, 0.25f, 1));
+   hdr_fill(al_map_rgba_f(3, 2, 1.5f, 1));
+   ALLEGRO_COLOR c = al_get_pixel(bb, 10, 10);
+   CHECK(c.r > 2.99f && fabsf(c.g - 2) < 0.01f, "vertex colour 3.0 is not clamped (%.2f %.2f %.2f)", c.r, c.g, c.b);
+   const char *semantics[] = { "COLOR0", "TEXCOORD1" };
+   for (int i = 0; i < 2; i++) {
+      ALLEGRO_SHADER *sh = hdr_shader(semantics[i]);
+      if (sh) {
+         float rc[4] = { 3, 2, 1.5f, 1 };
+         al_clear_to_color(al_map_rgba_f(0.25f, 0.25f, 0.25f, 1));
+         al_use_shader(sh);
+         al_set_shader_float_vector("RangeColor", 4, rc, 1);
+         hdr_fill(al_map_rgba_f(1, 1, 1, 1));
+         al_use_shader(NULL);
+         r = bb_red(d);
+         CHECK(r > 2.99f, "uniform colour 3.0 passed as %s is not clamped (%.2f)", semantics[i], r);
+         al_destroy_shader(sh);
+      }
+   }
+   al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_INVERSE_ALPHA);
+   ALLEGRO_LOCKED_REGION *lr = al_lock_bitmap_region(bb, 4, 4, 2, 2, ALLEGRO_PIXEL_FORMAT_ABGR_F32, ALLEGRO_LOCK_WRITEONLY);
+   if (lr) {
+      for (int y = 0; y < 2; y++)
+         for (int x = 0; x < 2; x++) {
+            float *p = (float *)((char *)lr->data + y * lr->pitch) + x * 4;
+            p[0] = 5.0f; p[1] = 0.5f; p[2] = 0.125f; p[3] = 1;
+         }
+      al_unlock_bitmap(bb);
+   }
+   c = al_get_pixel(bb, 5, 5);
+   CHECK(lr && c.r == 5.0f && c.g == 0.5f && c.b == 0.125f, "backbuffer lock: floats in and out (%.3f %.3f %.3f)", c.r, c.g, c.b);
+
+   double t0 = al_get_time();
+   for (int i = 0; i < 60; i++) {
+      al_clear_to_color(al_map_rgba_f(0.2f, 0.2f, 0.2f, 1));
+      al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_ONE);
+      al_draw_filled_circle(160, 100, 20 + i, al_map_rgba_f(1, 1, 0.8f, 1));
+      al_set_blender(ALLEGRO_ADD, ALLEGRO_ONE, ALLEGRO_INVERSE_ALPHA);
+      al_flip_display();
+   }
+   double ms = (al_get_time() - t0) * 1000 / 60;
+   CHECK(al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB, "60 frames presented, still HDR (%.2f ms per frame)", ms);
+
+   int px_r, px_g, px_b;
+   hdr_show(d, al_map_rgb(255, 0, 0));
+   screen_pixel(d, &px_r, &px_g, &px_b);
+   SCREEN_CHECK(px_r > 150 && px_g < 100 && px_b < 100, "HDR output: the window shows the frame (screen pixel %d,%d,%d)", px_r, px_g, px_b);
+   al_set_display_hdr_enabled(d, false);
+   hdr_show(d, al_map_rgb(0, 255, 0));
+   al_get_display_hdr_levels(d, &white2, &peak2);
+   CHECK(al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB && white2 == peak2,
+      "SDR output: HDR path kept, no headroom (SDR white %.0f, peak %.0f)", white2, peak2);
+   screen_pixel(d, &px_r, &px_g, &px_b);
+   SCREEN_CHECK(px_g > 150 && px_r < 100 && px_b < 100, "SDR output: the window shows the frame (screen pixel %d,%d,%d)", px_r, px_g, px_b);
+   al_set_display_hdr_enabled(d, true);
+   hdr_show(d, al_map_rgb(0, 0, 255));
+   screen_pixel(d, &px_r, &px_g, &px_b);
+   SCREEN_CHECK(px_b > 150 && px_r < 100 && px_g < 100, "HDR output again: the window shows the frame (screen pixel %d,%d,%d)", px_r, px_g, px_b);
+   al_get_display_hdr_levels(d, &white2, &peak2);
+   if (windows_hdr)
+      CHECK(peak2 == 1000 && white2 == white, "level override kept through SDR output (SDR white %.0f, peak %.0f)", white2, peak2);
+
+   CHECK(al_resize_display(d, 400, 300), "display resized");
+   al_set_target_backbuffer(d);
+   bb = al_get_backbuffer(d);
+   CHECK(al_get_bitmap_width(bb) == 400 && al_get_bitmap_height(bb) == 300 &&
+      al_get_bitmap_format(bb) == ALLEGRO_PIXEL_FORMAT_ABGR_F32, "after resize: %dx%d FP16 backbuffer",
+      al_get_bitmap_width(bb), al_get_bitmap_height(bb));
+   al_clear_to_color(al_map_rgba_f(0.2f, 0.2f, 0.2f, 1));
+   hdr_fill(al_map_rgba_f(4, 0, 0, 1));
+   r = bb_red(d);
+   CHECK(r > 3.99f, "drawing above 1.0 after the resize (%.2f)", r);
+   for (int i = 0; i < 5; i++) {
+      al_clear_to_color(al_map_rgba_f(0.2f, 0.2f, 0.2f, 1));
+      al_flip_display();
+   }
+   CHECK(al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB, "frames after resize presented, still HDR");
+   al_destroy_display(d);
+   CHECK(true, "HDR display destroyed");
+
+   /* HDR10: 10-bit PQ swap chain (sRGB colour space while the output is SDR) */
+   al_set_new_display_d3d11(true);
+   al_set_new_display_hdr(ALLEGRO_HDR_HDR10);
+   al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED);
+   d = al_create_display(320, 200);
+   al_set_new_display_hdr(ALLEGRO_HDR_OFF);
+   al_set_new_display_d3d11(false);
+   CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_HDR10, "HDR10 display (mode %d)", d ? al_get_display_hdr(d) : -1);
+   if (d) {
+      hdr_show(d, al_map_rgb(255, 0, 0));
+      screen_pixel(d, &px_r, &px_g, &px_b);
+      SCREEN_CHECK(px_r > 150 && px_g < 100 && px_b < 100, "HDR10 output: the window shows the frame (screen pixel %d,%d,%d)", px_r, px_g, px_b);
+      al_destroy_display(d);
+   }
+
+   al_set_new_display_d3d11(true);
+   al_set_new_display_hdr(ALLEGRO_HDR_AUTO);
+   d = al_create_display(320, 200);
+   al_set_new_display_hdr(ALLEGRO_HDR_OFF);
+   al_set_new_display_d3d11(false);
+   if (windows_hdr)
+      CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_SCRGB, "ALLEGRO_HDR_AUTO on a monitor with Windows HDR on: scRGB");
+   else
+      CHECK(d && al_get_display_hdr(d) == ALLEGRO_HDR_OFF, "ALLEGRO_HDR_AUTO with Windows HDR off: no HDR");
+   if (d) {
+      hdr_show(d, al_map_rgb(255, 0, 0));
+      al_destroy_display(d);
+   }
+}
+#undef SCREEN_CHECK
+
 /* ------------------------------------------------ indexed draw's range */
 
 /* draw_prim_common finds the indices' lowest and highest (d3d_disp_icbm.inc,
@@ -1375,11 +1557,17 @@ static void bench_api(int api_flag, bool d3d11, const char *api, const char *ttf
    al_set_new_display_option(ALLEGRO_VSYNC, 2, ALLEGRO_REQUIRE);
    al_set_new_display_option(ALLEGRO_DEPTH_SIZE, 0, ALLEGRO_DONTCARE);
    size_t mem0 = private_bytes();
+   /* ICBM_SELFTEST_BENCH_HDR=1: scRGB HDR displays (Direct3D only) */
+   if (getenv("ICBM_SELFTEST_BENCH_HDR"))
+      al_set_new_display_hdr(ALLEGRO_HDR_SCRGB);
    ALLEGRO_DISPLAY *d = al_create_display(1280, 720);
+   al_set_new_display_hdr(ALLEGRO_HDR_OFF);
    al_set_new_display_d3d11(false);
    if (!d) { printf("  %-14s no display\n", api); return; }
    if (d3d11 && !al_get_display_d3d11(d))
       printf("  %-14s (fell back to Direct3D 9)\n", api);
+   if (getenv("ICBM_SELFTEST_BENCH_HDR"))
+      printf("  %-14s HDR mode %d\n", api, al_get_display_hdr(d));
    ALLEGRO_BITMAP *atlas = al_create_bitmap(256, 256);
    al_set_target_bitmap(atlas);
    for (int i = 0; i < 64; i++)
@@ -1480,8 +1668,14 @@ int main(int argc, char **argv)
       if (!only || !strcmp(only, "opengl")) bench_api(ALLEGRO_OPENGL, false, "OpenGL", argv[2], secs);
       return 0;
    }
+   if (getenv("ICBM_SELFTEST_D3D11_HDR_ONLY")) {
+      test_d3d11_hdr();
+      printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+      return failures ? 1 : 0;
+   }
    if (getenv("ICBM_SELFTEST_D3D11_ONLY")) {
       run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 11", argv[2], true, true);
+      test_d3d11_hdr();
       printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
       return failures ? 1 : 0;
    }
@@ -1502,6 +1696,7 @@ int main(int argc, char **argv)
    run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 9Ex (the default)", argv[2], true); /* from here on the process is on 9Ex */
    test_hdr();
    run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 11", argv[2], true, true);
+   test_d3d11_hdr();
 
    printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
    return failures ? 1 : 0;

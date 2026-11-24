@@ -374,16 +374,17 @@ index c2c894b9aa29aa07f6936b85b402de0d46d955e6..81a1811da52b50c5cf9d3d913b6e7a93
  
     return true;
 diff --git a/cmake/FileList.cmake b/cmake/FileList.cmake
-index 5426172e6fcd5f8d207222139ede402ac4d85cf0..a1c817c3d5e8bd7892b3d42100aad7f79d58e56a 100644
+index 5426172e6fcd5f8d207222139ede402ac4d85cf0..0ed3a27369f3c0e792ea2453a1b5a8d4a238123b 100644
 --- a/cmake/FileList.cmake
 +++ b/cmake/FileList.cmake
-@@ -87,6 +87,9 @@ set(ALLEGRO_SRC_D3D_FILES
+@@ -87,6 +87,10 @@ set(ALLEGRO_SRC_D3D_FILES
      src/win/d3d_render_state.cpp
      src/win/d3d_shader.cpp
      src/win/d3d_d3dx9.cpp
 +    src/win/d3d11_disp_icbm.cpp
 +    src/win/d3d11_bmp_icbm.cpp
 +    src/win/d3d11_shader_icbm.cpp
++    src/win/d3d11_hdr_icbm.cpp
      )
  
  set(ALLEGRO_SRC_OPENGL_FILES
