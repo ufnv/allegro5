@@ -134,6 +134,17 @@ struct ICBM_D3D11_LAYOUT
    uintptr_t serial;            /* decl->d3d_decl: a number given at creation */
    ID3D11InputLayout *layout;   /* NULL: the decl cannot feed this shader */
    bool uses_zero_stream;
+   ID3D11VertexShader *vs;      /* the vertex stage drawn with it (s->vs or an integer-input variant) */
+};
+
+/* A vertex stage for a decl with integer elements (SHORT_2/4, UBYTE_4 not
+ * normalized): D3D9 read them as floats of their values; Direct3D 11 has no
+ * such format, so vs_main is wrapped to take them as int/uint and convert. */
+struct ICBM_D3D11_VSVAR
+{
+   std::string key;             /* "TEXCOORD0=int;TEXCOORD3=uint;" */
+   ID3D11VertexShader *vs;      /* NULL: could not be made (the plain one used) */
+   ID3DBlob *code;
 };
 
 typedef struct ALLEGRO_SHADER_D3D11
@@ -161,6 +172,8 @@ typedef struct ALLEGRO_SHADER_D3D11
    ID3D11PixelShader *ps_alpha;
    int ps_alpha_state;   /* 0 not tried, 1 made, -1 cannot be made */
    std::vector<ICBM_D3D11_LAYOUT> *layouts;
+   std::vector<ICBM_D3D11_VSVAR> *vs_vars;
+   std::string *vs_src;
    /* Textures set with al_set_shader_sampler, by stage and slot. */
    /* the driver's per-draw uniforms (ICBM_D3D11_SV_*): index in vars per stage, -1 none */
    int std_var[7][2];

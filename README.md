@@ -181,7 +181,10 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
   mark buffers, locked whole every frame, were uploaded whole on unlock, 43 %
   of the main thread). A shader variable takes no more than its own components
   (ICBM sets a float2 from 3 floats; the third drew the sea white), and a value
-  written as it is costs no flush. `ICBM_D3D11_DUMP=<variable>` in the
+  written as it is costs no flush. Integer vertex elements (SHORT_2/4,
+  UBYTE_4, not normalized) reach the shader as the floats of their values, as
+  on D3D9, through a vertex-stage variant per kind (ICBM's city models and
+  units' bone index). `ICBM_D3D11_DUMP=<variable>` in the
   environment writes a shader's variables and bindings to `d3d11_dump.txt`. Sampler states and the alpha test work as on D3D9. The
   game itself still calls the D3D9 device in a few places (device-lost
   watcher, the shadow depth surfaces, the glyph texture size, the adapter
@@ -322,7 +325,8 @@ off), textures and samplers numbered apart (each texture at its own sampler),
 the `register(s1) = sampler_state` form, locks from a worker thread without a
 display while the main thread holds batched quads, dynamic vertex and index
 buffers locked whole every frame and a partial lock after them keeping the
-rest, mipmaps, a bitmap depth buffer, a resize and drawing
+rest, UBYTE_4 and SHORT_2 elements read by a shader as the floats of their
+values, mipmaps, a bitmap depth buffer, a resize and drawing
 after a flip. Then a Direct3D 11 display with HDR (scRGB): the levels and
 their override, the FP16 backbuffer (`ABGR_F32`) while new bitmaps stay SDR,
 additive blending, vertex colours and uniforms (COLOR0, TEXCOORD1) above 1.0,

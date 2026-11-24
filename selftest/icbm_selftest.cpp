@@ -1505,6 +1505,52 @@ static void test_d3d11(void)
       al_destroy_index_buffer(dib);
    }
 
+   /* integer elements (UBYTE_4, SHORT_2, not normalized) read by a shader as
+    * floats of their values, as D3D9 did (ICBM: the units' bone index, the
+    * city models' pixel texture coordinates) */
+   {
+      struct IV { float x, y, z; unsigned char b[4]; short sh[2]; };
+      ALLEGRO_VERTEX_ELEMENT eli[] = {
+         { ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_3, 0 },
+         { ALLEGRO_PRIM_USER_ATTR, ALLEGRO_PRIM_UBYTE_4, 12 },
+         { ALLEGRO_PRIM_USER_ATTR + 1, ALLEGRO_PRIM_SHORT_2, 16 },
+         { 0, 0, 0 } };
+      ALLEGRO_VERTEX_DECL *decli = al_create_vertex_decl(eli, sizeof(IV));
+      static const char *ivs =
+         "struct VS_INPUT { float4 Position : POSITION0; float4 Bytes : TEXCOORD2; float2 Shorts : TEXCOORD3; };\n"
+         "struct VS_OUTPUT { float4 Position : POSITION0; float4 Color : COLOR0; };\n"
+         "float4x4 al_projview_matrix;\n"
+         "VS_OUTPUT vs_main(VS_INPUT Input)\n"
+         "{\n"
+         "   VS_OUTPUT o;\n"
+         "   o.Position = mul(Input.Position, al_projview_matrix);\n"
+         "   o.Color = float4(Input.Bytes.x / 255.0, Input.Bytes.y / 255.0, Input.Shorts.x / 255.0, 1.0);\n"
+         "   return o;\n"
+         "}\n";
+      static const char *ips =
+         "float4 ps_main(float4 c : COLOR0) : COLOR0 { return c; }\n";
+      ALLEGRO_SHADER *ish = al_create_shader(ALLEGRO_SHADER_HLSL);
+      bool built = ish && al_attach_shader_source(ish, ALLEGRO_VERTEX_SHADER, ivs) &&
+         al_attach_shader_source(ish, ALLEGRO_PIXEL_SHADER, ips) && al_build_shader(ish);
+      CHECK(decli && built, "integer-input test shader builds");
+      if (decli && built) {
+         IV iv[4];
+         const float px[4] = { 10, 50, 50, 10 }, py[4] = { 100, 100, 140, 140 };
+         for (int k = 0; k < 4; k++) {
+            iv[k].x = px[k]; iv[k].y = py[k]; iv[k].z = 0;
+            iv[k].b[0] = 255; iv[k].b[1] = 128; iv[k].b[2] = 7; iv[k].b[3] = 1;
+            iv[k].sh[0] = 64; iv[k].sh[1] = -3;
+         }
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(ish);
+         al_draw_prim(iv, decli, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 30, 120, 255, 128, 64, "UBYTE_4 and SHORT_2 read as the floats of their values");
+      }
+      if (ish) al_destroy_shader(ish);
+      if (decli) al_destroy_vertex_decl(decli);
+   }
+
    struct TVC { float x, y; float u, v; ALLEGRO_COLOR c; };
    ALLEGRO_VERTEX_ELEMENT elc[] = {
       { ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_2, 0 },
