@@ -87,6 +87,7 @@ struct ICBM_D3D11_CBUF
 struct ICBM_D3D11_VAR
 {
    std::string name;
+   unsigned hash;      /* of the name (write_var) */
    int stage;          /* 0 vertex, 1 pixel */
    int cb;             /* index into cbufs[stage] */
    UINT offset, size;
