@@ -446,6 +446,8 @@ extern "C" void _al_d3d_icbm_window_message(ALLEGRO_DISPLAY *display, UINT messa
 
    if (!display || !(display->flags & ALLEGRO_DIRECT3D_INTERNAL))
       return;
+   if (al_get_display_d3d11(display)) /* not an ALLEGRO_DISPLAY_D3D */
+      return;
    hdr = icbm_hdr((ALLEGRO_DISPLAY_D3D *)display);
    if (!hdr)
       return;
@@ -1163,6 +1165,8 @@ static void icbm_hdr_idle(ALLEGRO_DISPLAY_D3D *d)
 static ALLEGRO_DISPLAY_D3D *icbm_hdr_d3d_display(ALLEGRO_DISPLAY *display)
 {
    if (!display || !(al_get_display_flags(display) & ALLEGRO_DIRECT3D_INTERNAL))
+      return NULL;
+   if (al_get_display_d3d11(display)) /* the Direct3D 11 driver has no HDR path */
       return NULL;
    return (ALLEGRO_DISPLAY_D3D *)display;
 }

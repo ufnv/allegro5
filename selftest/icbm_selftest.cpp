@@ -1056,15 +1056,382 @@ static void test_gl_destroy_waits(void)
    CHECK(worst < 3.0, "slowest destroy %.3f s", worst);
 }
 
-static void run_display_tests(int api_flag, const char *api, const char *ttf, bool d3d9ex = false)
+/* ------------------------------------------------------- Direct3D 11 */
+
+static void rgb_at(ALLEGRO_BITMAP *b, int x, int y, int *r, int *g, int *bl)
+{
+   unsigned char rr, gg, bb;
+   al_unmap_rgb(al_get_pixel(b, x, y), &rr, &gg, &bb);
+   *r = rr; *g = gg; *bl = bb;
+}
+
+static bool near_rgb(ALLEGRO_BITMAP *b, int x, int y, int r, int g, int bl, int tol = 3)
+{
+   int rr, gg, bb;
+   rgb_at(b, x, y, &rr, &gg, &bb);
+   return abs(rr - r) <= tol && abs(gg - g) <= tol && abs(bb - bl) <= tol;
+}
+
+#define RGB_CHECK(b, x, y, r, g, bl, what) do { int r_, g_, b_; rgb_at(b, x, y, &r_, &g_, &b_); \
+   CHECK(near_rgb(b, x, y, r, g, bl), "%s: (%d,%d,%d) expected (%d,%d,%d)", what, r_, g_, b_, r, g, bl); } while (0)
+
+/* topic 22: the Direct3D 11 display driver */
+static void test_d3d11(void)
+{
+   printf("[Direct3D 11 driver]\n");
+   ALLEGRO_DISPLAY *d = al_get_current_display();
+   ALLEGRO_BITMAP *bb = al_get_backbuffer(d);
+   CHECK(al_get_display_d3d11(d) && al_get_d3d11_device(d) && al_get_d3d11_context(d),
+      "Direct3D 11 display with device and context");
+   CHECK(al_get_d3d_device(d) == NULL && !al_is_d3d_device_lost(d) && al_get_display_hdr(d) == ALLEGRO_HDR_OFF,
+      "the Direct3D 9 getters answer NULL / not lost / no HDR");
+   CHECK(al_get_display_flags(d) & ALLEGRO_PROGRAMMABLE_PIPELINE, "always the programmable pipeline");
+
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgb(10, 20, 30));
+   RGB_CHECK(bb, 5, 5, 10, 20, 30, "clear + backbuffer read back");
+
+   /* bitmaps: red left half, green right half */
+   ALLEGRO_BITMAP *src = al_create_bitmap(8, 8);
+   CHECK(src && al_get_d3d11_texture(src) != NULL, "video bitmap with a texture");
+   al_set_target_bitmap(src);
+   al_clear_to_color(al_map_rgb(255, 0, 0));
+   al_draw_filled_rectangle(4, 0, 8, 8, al_map_rgb(0, 255, 0));
+   RGB_CHECK(src, 1, 1, 255, 0, 0, "render to texture: clear");
+   RGB_CHECK(src, 6, 1, 0, 255, 0, "render to texture: filled rectangle");
+
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_draw_bitmap(src, 10, 10, 0);
+   al_draw_bitmap(src, 30, 10, ALLEGRO_FLIP_HORIZONTAL);
+   ALLEGRO_BITMAP *sub = al_create_sub_bitmap(src, 4, 0, 4, 8);
+   al_draw_bitmap(sub, 50, 10, 0);
+   al_draw_tinted_bitmap(src, al_map_rgba_f(0.5f, 0.5f, 0.5f, 1.0f), 70, 10, 0);
+   al_draw_scaled_bitmap(src, 0, 0, 8, 8, 90, 10, 32, 32, 0);
+   RGB_CHECK(bb, 11, 11, 255, 0, 0, "al_draw_bitmap left");
+   RGB_CHECK(bb, 15, 11, 0, 255, 0, "al_draw_bitmap right");
+   RGB_CHECK(bb, 31, 11, 0, 255, 0, "flipped horizontally");
+   RGB_CHECK(bb, 51, 11, 0, 255, 0, "sub-bitmap source");
+   RGB_CHECK(bb, 71, 11, 128, 0, 0, "tinted");
+   RGB_CHECK(bb, 95, 20, 255, 0, 0, "scaled (left)");
+   RGB_CHECK(bb, 115, 20, 0, 255, 0, "scaled (right)");
+
+   /* held drawing: the transform is applied on the CPU */
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   ALLEGRO_TRANSFORM t, old;
+   al_copy_transform(&old, al_get_current_transform());
+   al_hold_bitmap_drawing(true);
+   for (int i = 0; i < 10; i++) {
+      al_identity_transform(&t);
+      al_translate_transform(&t, 10.0f + i * 10, 40);
+      al_use_transform(&t);
+      al_draw_bitmap(src, 0, 0, 0);
+   }
+   al_hold_bitmap_drawing(false);
+   al_use_transform(&old);
+   RGB_CHECK(bb, 11, 41, 255, 0, 0, "held drawing, first");
+   RGB_CHECK(bb, 105, 41, 0, 255, 0, "held drawing, last");
+
+   /* clipping confines clears and drawing */
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_set_clipping_rectangle(20, 20, 20, 20);
+   al_clear_to_color(al_map_rgb(255, 255, 255));
+   al_draw_filled_rectangle(0, 0, 100, 100, al_map_rgb(0, 0, 255));
+   al_reset_clipping_rectangle();
+   RGB_CHECK(bb, 25, 25, 0, 0, 255, "inside the clip");
+   RGB_CHECK(bb, 45, 45, 0, 0, 0, "outside the clip");
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_set_clipping_rectangle(20, 20, 20, 20);
+   al_clear_to_color(al_map_rgb(255, 255, 255));
+   al_reset_clipping_rectangle();
+   RGB_CHECK(bb, 25, 25, 255, 255, 255, "a clear inside the clip");
+   RGB_CHECK(bb, 45, 45, 0, 0, 0, "a clear stops at the clip");
+
+   /* sub-bitmap target */
+   ALLEGRO_BITMAP *tgt = al_create_bitmap(32, 32);
+   ALLEGRO_BITMAP *tsub = al_create_sub_bitmap(tgt, 8, 8, 16, 16);
+   al_set_target_bitmap(tgt);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_set_target_bitmap(tsub);
+   al_clear_to_color(al_map_rgb(0, 0, 255));
+   al_draw_filled_rectangle(0, 0, 4, 4, al_map_rgb(255, 0, 0));
+   RGB_CHECK(tgt, 9, 9, 255, 0, 0, "sub-bitmap target: drawing offset");
+   RGB_CHECK(tgt, 20, 20, 0, 0, 255, "sub-bitmap target: clear inside");
+   RGB_CHECK(tgt, 2, 2, 0, 0, 0, "sub-bitmap target: nothing outside");
+
+   /* locks: format conversion, partial read-write */
+   ALLEGRO_BITMAP *lk = al_create_bitmap(16, 16);
+   al_set_target_bitmap(lk);
+   al_clear_to_color(al_map_rgb(50, 60, 70));
+   ALLEGRO_LOCKED_REGION *lr = al_lock_bitmap_region(lk, 4, 4, 2, 2, ALLEGRO_PIXEL_FORMAT_ABGR_8888_LE, ALLEGRO_LOCK_READWRITE);
+   CHECK(lr != NULL, "partial lock in another format");
+   if (lr) {
+      unsigned char *p = (unsigned char *)lr->data;
+      CHECK(p[0] == 50 && p[1] == 60 && p[2] == 70, "read back converted (%d,%d,%d)", p[0], p[1], p[2]);
+      p[0] = 1; p[1] = 2; p[2] = 3; p[3] = 255;
+      al_unlock_bitmap(lk);
+   }
+   RGB_CHECK(lk, 4, 4, 1, 2, 3, "written pixel uploaded");
+   RGB_CHECK(lk, 5, 4, 50, 60, 70, "the rest of the region kept");
+   lr = al_lock_bitmap(lk, ALLEGRO_PIXEL_FORMAT_ARGB_8888, ALLEGRO_LOCK_WRITEONLY);
+   if (lr) {
+      for (int y = 0; y < 16; y++)
+         for (int x = 0; x < 16; x++)
+            *(uint32_t *)((char *)lr->data + y * lr->pitch + x * 4) = 0xFF102030;
+      al_unlock_bitmap(lk);
+   }
+   RGB_CHECK(lk, 9, 9, 0x10, 0x20, 0x30, "write-only lock of the whole bitmap");
+
+   /* primitives: fan, loop, indexed, buffers, custom decl with a texture */
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   ALLEGRO_VERTEX q[4];
+   memset(q, 0, sizeof q);
+   const float qx[4] = { 10, 40, 40, 10 }, qy[4] = { 10, 10, 40, 40 };
+   for (int i = 0; i < 4; i++) { q[i].x = qx[i]; q[i].y = qy[i]; q[i].color = al_map_rgb(255, 255, 0); }
+   al_draw_prim(q, NULL, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+   RGB_CHECK(bb, 25, 25, 255, 255, 0, "triangle fan");
+   for (int i = 0; i < 4; i++) { q[i].x = qx[i] + 50.5f; q[i].y = qy[i] + 0.5f; q[i].color = al_map_rgb(0, 255, 255); }
+   al_draw_prim(q, NULL, NULL, 0, 4, ALLEGRO_PRIM_LINE_LOOP);
+   RGB_CHECK(bb, 60, 25, 0, 255, 255, "line loop: the closing edge");
+   RGB_CHECK(bb, 75, 25, 0, 0, 0, "line loop: not filled");
+   al_draw_filled_circle(150, 25, 10, al_map_rgb(255, 0, 255));
+   RGB_CHECK(bb, 150, 25, 255, 0, 255, "al_draw_filled_circle");
+   al_draw_line(10, 60.5f, 100, 60.5f, al_map_rgb(255, 128, 0), 1);
+   RGB_CHECK(bb, 50, 60, 255, 128, 0, "al_draw_line");
+
+   for (int i = 0; i < 4; i++) { q[i].x = qx[i] + 100; q[i].y = qy[i] + 60; q[i].color = al_map_rgb(0, 128, 255); }
+   ALLEGRO_VERTEX_BUFFER *vb = al_create_vertex_buffer(NULL, q, 4, ALLEGRO_PRIM_BUFFER_STATIC);
+   int ind[6] = { 0, 1, 2, 0, 2, 3 };
+   ALLEGRO_INDEX_BUFFER *ib = al_create_index_buffer(4, ind, 6, ALLEGRO_PRIM_BUFFER_STATIC);
+   CHECK(vb && ib, "vertex and index buffers");
+   if (vb && ib) {
+      al_draw_indexed_buffer(vb, NULL, ib, 0, 6, ALLEGRO_PRIM_TRIANGLE_LIST);
+      RGB_CHECK(bb, 125, 85, 0, 128, 255, "indexed buffer draw");
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_draw_vertex_buffer(vb, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+      RGB_CHECK(bb, 125, 85, 0, 128, 255, "vertex buffer as a fan");
+   }
+   al_destroy_vertex_buffer(vb);
+   al_destroy_index_buffer(ib);
+
+   struct TVC { float x, y; float u, v; ALLEGRO_COLOR c; };
+   ALLEGRO_VERTEX_ELEMENT elc[] = {
+      { ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_2, 0 },
+      { ALLEGRO_PRIM_TEX_COORD_PIXEL, ALLEGRO_PRIM_FLOAT_2, 8 },
+      { ALLEGRO_PRIM_COLOR_ATTR, 0, 16 },
+      { 0, 0, 0 } };
+   ALLEGRO_VERTEX_DECL *declc = al_create_vertex_decl(elc, sizeof(TVC));
+   ALLEGRO_COLOR w = al_map_rgb(255, 255, 255);
+   TVC tvc[4] = { { 200, 10, 0, 0, w }, { 232, 10, 8, 0, w }, { 232, 42, 8, 8, w }, { 200, 42, 0, 8, w } };
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_draw_prim(tvc, declc, src, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+   RGB_CHECK(bb, 205, 20, 255, 0, 0, "custom decl, pixel texture coordinates (left)");
+   RGB_CHECK(bb, 227, 20, 0, 255, 0, "custom decl, pixel texture coordinates (right)");
+   /* the right half of src through a sub-bitmap: offsets in the texture matrix */
+   al_draw_prim(tvc, declc, sub, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+   RGB_CHECK(bb, 205, 20, 0, 255, 0, "custom decl, sub-bitmap texture");
+   /* a decl without colour: the colour input reads zeros (0,0,0,1) */
+   struct TV { float x, y; float u, v; };
+   ALLEGRO_VERTEX_ELEMENT el[] = {
+      { ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_2, 0 },
+      { ALLEGRO_PRIM_TEX_COORD_PIXEL, ALLEGRO_PRIM_FLOAT_2, 8 },
+      { 0, 0, 0 } };
+   ALLEGRO_VERTEX_DECL *decl = al_create_vertex_decl(el, sizeof(TV));
+   TV tv[4] = { { 250, 10, 0, 0 }, { 282, 10, 8, 0 }, { 282, 42, 8, 8 }, { 250, 42, 0, 8 } };
+   int drawn = al_draw_prim(tv, decl, src, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+   CHECK(drawn == 2, "a decl without colour draws (%d primitives)", drawn);
+   al_destroy_vertex_decl(decl);
+   al_destroy_vertex_decl(declc);
+
+   /* a user shader in the Direct3D 9 driver's dialect */
+   ALLEGRO_SHADER *sh = al_create_shader(ALLEGRO_SHADER_HLSL);
+   static const char *ps =
+      "bool al_use_tex;\n"
+      "texture al_tex;\n"
+      "sampler2D s = sampler_state { texture = <al_tex>; };\n"
+      "float k;\n"
+      "float3 add_col;\n"
+      "float4 ps_main(VS_OUTPUT Input) : COLOR0\n"
+      "{\n"
+      "   float4 c = Input.Color * tex2D(s, Input.TexCoord);\n"
+      "   return float4(c.rgb * k + add_col, c.a);\n"
+      "}\n";
+   bool ok = sh &&
+      al_attach_shader_source(sh, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+      al_attach_shader_source(sh, ALLEGRO_PIXEL_SHADER, ps) && al_build_shader(sh);
+   CHECK(ok, "D3D9-style HLSL shader builds%s%s", ok ? "" : ": ", ok ? "" : (sh ? al_get_shader_log(sh) : "none"));
+   if (ok) {
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_use_shader(sh);
+      CHECK(al_set_shader_float("k", 0.5f), "al_set_shader_float finds the uniform");
+      float add[3] = { 0, 0, 0.25f };
+      CHECK(al_set_shader_float_vector("add_col", 3, add, 1), "al_set_shader_float_vector");
+      CHECK(!al_set_shader_float("not_there", 1), "an unknown uniform is reported");
+      al_draw_bitmap(src, 10, 10, 0);
+      al_use_shader(NULL);
+      RGB_CHECK(bb, 11, 11, 128, 0, 64, "shader output (red * 0.5 + blue 0.25)");
+      /* a second texture by the sampler_state name */
+      ALLEGRO_SHADER *sh2 = al_create_shader(ALLEGRO_SHADER_HLSL);
+      static const char *ps2 =
+         "texture al_tex;\n"
+         "sampler2D s = sampler_state { texture = <al_tex>; };\n"
+         "texture other_tex;\n"
+         "sampler2D s2 = sampler_state { texture = <other_tex>; };\n"
+         "float4 ps_main(VS_OUTPUT Input) : COLOR0\n"
+         "{\n"
+         "   return tex2D(s, Input.TexCoord) * 0.5 + tex2D(s2, float2(0.1, 0.1)) * 0.5;\n"
+         "}\n";
+      bool ok2 = sh2 &&
+         al_attach_shader_source(sh2, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+         al_attach_shader_source(sh2, ALLEGRO_PIXEL_SHADER, ps2) && al_build_shader(sh2);
+      CHECK(ok2, "two-texture shader builds%s%s", ok2 ? "" : ": ", ok2 ? "" : (sh2 ? al_get_shader_log(sh2) : "none"));
+      if (ok2) {
+         ALLEGRO_BITMAP *blue = al_create_bitmap(4, 4);
+         al_set_target_bitmap(blue);
+         al_clear_to_color(al_map_rgb(0, 0, 255));
+         al_set_target_backbuffer(d);
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_use_shader(sh2);
+         CHECK(al_set_shader_sampler("other_tex", blue, 1), "al_set_shader_sampler by the sampler_state texture name");
+         al_draw_bitmap(src, 10, 10, 0);
+         al_use_shader(NULL);
+         RGB_CHECK(bb, 11, 11, 128, 0, 128, "two textures mixed");
+         al_destroy_bitmap(blue);
+      }
+      if (sh2) al_destroy_shader(sh2);
+   }
+   if (sh) al_destroy_shader(sh);
+
+   /* mipmaps: a 1-pixel checkerboard shrunk to 1/16 is grey */
+   al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP | ALLEGRO_MIPMAP | ALLEGRO_MIN_LINEAR | ALLEGRO_MAG_LINEAR);
+   ALLEGRO_BITMAP *chk = al_create_bitmap(64, 64);
+   al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+   lr = al_lock_bitmap(chk, ALLEGRO_PIXEL_FORMAT_ARGB_8888, ALLEGRO_LOCK_WRITEONLY);
+   if (lr) {
+      for (int y = 0; y < 64; y++)
+         for (int x = 0; x < 64; x++)
+            *(uint32_t *)((char *)lr->data + y * lr->pitch + x * 4) = ((x + y) & 1) ? 0xFFFFFFFF : 0xFF000000;
+      al_unlock_bitmap(chk);
+   }
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_draw_scaled_bitmap(chk, 0, 0, 64, 64, 10, 10, 4, 4, 0);
+   int r_, g_, b_;
+   rgb_at(bb, 11, 11, &r_, &g_, &b_);
+   CHECK(r_ > 90 && r_ < 165, "mipmapped bitmap shrunk 16x: grey %d (white or black without mipmaps)", r_);
+   al_destroy_bitmap(chk);
+
+   /* depth buffer of a bitmap */
+   al_set_new_bitmap_depth(16);
+   ALLEGRO_BITMAP *db = al_create_bitmap(32, 32);
+   al_set_new_bitmap_depth(0);
+   al_set_target_bitmap(db);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_clear_depth_buffer(1);
+   al_set_render_state(ALLEGRO_DEPTH_TEST, 1);
+   ALLEGRO_VERTEX tri[3];
+   memset(tri, 0, sizeof tri);
+   tri[0].x = 0; tri[0].y = 0; tri[1].x = 32; tri[1].y = 0; tri[2].x = 0; tri[2].y = 64;
+   for (int i = 0; i < 3; i++) { tri[i].z = 0.0f; tri[i].color = al_map_rgb(255, 0, 0); }
+   al_draw_prim(tri, NULL, NULL, 0, 3, ALLEGRO_PRIM_TRIANGLE_LIST);
+   for (int i = 0; i < 3; i++) { tri[i].z = 0.5f; tri[i].color = al_map_rgb(0, 255, 0); }
+   al_draw_prim(tri, NULL, NULL, 0, 3, ALLEGRO_PRIM_TRIANGLE_LIST);
+   al_set_render_state(ALLEGRO_DEPTH_TEST, 0);
+   RGB_CHECK(db, 4, 4, 255, 0, 0, "bitmap depth buffer keeps the nearer triangle");
+   al_destroy_bitmap(db);
+
+   /* resize */
+   al_set_target_backbuffer(d);
+   bool rs = al_resize_display(d, 400, 240);
+   CHECK(rs && al_get_display_width(d) == 400 && al_get_display_height(d) == 240,
+      "al_resize_display to 400x240 (%dx%d)", al_get_display_width(d), al_get_display_height(d));
+   bb = al_get_backbuffer(d);
+   al_set_target_backbuffer(d);
+   al_clear_to_color(al_map_rgb(0, 0, 0));
+   al_draw_filled_rectangle(380, 220, 400, 240, al_map_rgb(200, 100, 50));
+   RGB_CHECK(bb, 390, 230, 200, 100, 50, "drawing in the resized backbuffer");
+   al_flip_display();
+   al_clear_to_color(al_map_rgb(0, 50, 0));
+   RGB_CHECK(bb, 390, 230, 0, 50, 0, "drawing after a flip (the flip model unbinds the back buffer)");
+   al_resize_display(d, 320, 200);
+
+   al_destroy_bitmap(tsub);
+   al_destroy_bitmap(tgt);
+   al_destroy_bitmap(lk);
+   al_destroy_bitmap(sub);
+   al_destroy_bitmap(src);
+   al_set_target_backbuffer(d);
+}
+
+
+/* ICBM_SELFTEST_BENCH=<seconds>: frames a second of one scene on Direct3D
+ * 9Ex, Direct3D 11 and OpenGL (vsync off, 1280x720): 20000 held sprites
+ * from one atlas, 2000 lines, 200 filled circles, 50 lines of text. */
+static void bench_api(int api_flag, bool d3d11, const char *api, const char *ttf, double seconds)
+{
+   al_set_new_display_d3d11(d3d11);
+   al_set_new_display_flags(api_flag | ALLEGRO_WINDOWED);
+   al_set_new_display_option(ALLEGRO_VSYNC, 2, ALLEGRO_REQUIRE);
+   al_set_new_display_option(ALLEGRO_DEPTH_SIZE, 0, ALLEGRO_DONTCARE);
+   size_t mem0 = private_bytes();
+   ALLEGRO_DISPLAY *d = al_create_display(1280, 720);
+   al_set_new_display_d3d11(false);
+   if (!d) { printf("  %-14s no display\n", api); return; }
+   if (d3d11 && !al_get_display_d3d11(d))
+      printf("  %-14s (fell back to Direct3D 9)\n", api);
+   ALLEGRO_BITMAP *atlas = al_create_bitmap(256, 256);
+   al_set_target_bitmap(atlas);
+   for (int i = 0; i < 64; i++)
+      al_draw_filled_rectangle((float)((i % 8) * 32), (float)((i / 8) * 32), (float)((i % 8) * 32 + 32), (float)((i / 8) * 32 + 32),
+         al_map_rgba(i * 4, 255 - i * 4, (i * 37) & 255, 200));
+   ALLEGRO_BITMAP *spr[64];
+   for (int i = 0; i < 64; i++)
+      spr[i] = al_create_sub_bitmap(atlas, (i % 8) * 32, (i / 8) * 32, 32, 32);
+   ALLEGRO_FONT *font = al_load_ttf_font(ttf, 16, 0);
+   al_set_target_backbuffer(d);
+   int frames = 0;
+   double t0 = al_get_time(), worst = 0, last = t0;
+   while (al_get_time() - t0 < seconds) {
+      al_clear_to_color(al_map_rgb(20, 20, 40));
+      al_hold_bitmap_drawing(true);
+      for (int i = 0; i < 20000; i++)
+         al_draw_bitmap(spr[i & 63], (float)((i * 37 + frames) % 1248), (float)((i * 91) % 688), 0);
+      al_hold_bitmap_drawing(false);
+      for (int i = 0; i < 2000; i++)
+         al_draw_line((float)(i % 1280), 0, (float)((i * 7 + frames) % 1280), 720, al_map_rgba(255, 255, 255, 80), 1);
+      for (int i = 0; i < 200; i++)
+         al_draw_filled_circle((float)((i * 61) % 1280), (float)((i * 29) % 720), 12, al_map_rgba(255, 0, 0, 128));
+      if (font)
+         for (int i = 0; i < 50; i++)
+            al_draw_textf(font, al_map_rgb(255, 255, 0), 10, (float)(i * 14), 0, "Frame %d line %d of the benchmark text", frames, i);
+      al_flip_display();
+      frames++;
+      double now = al_get_time();
+      if (frames > 1 && now - last > worst) worst = now - last;
+      last = now;
+   }
+   double el = al_get_time() - t0;
+   printf("  %-14s %7.1f fps  (%d frames, slowest %.1f ms, private memory %.0f MB, +%.0f MB for the display)\n",
+      api, frames / el, frames, worst * 1000.0, (double)private_bytes() / 1048576.0,
+      ((double)private_bytes() - (double)mem0) / 1048576.0);
+   if (font) al_destroy_font(font);
+   for (int i = 0; i < 64; i++) al_destroy_bitmap(spr[i]);
+   al_destroy_bitmap(atlas);
+   al_destroy_display(d);
+}
+
+static void run_display_tests(int api_flag, const char *api, const char *ttf, bool d3d9ex = false, bool d3d11 = false)
 {
    bool is_opengl = api_flag == ALLEGRO_OPENGL;
    if (!is_opengl)
       al_set_new_display_d3d9ex(d3d9ex);
+   al_set_new_display_d3d11(d3d11);
    printf("\n===== %s display =====\n", api);
    al_set_new_display_flags(api_flag | ALLEGRO_WINDOWED);
    al_set_new_display_option(ALLEGRO_DEPTH_SIZE, 16, ALLEGRO_SUGGEST);
    ALLEGRO_DISPLAY *d = al_create_display(320, 200);
+   al_set_new_display_d3d11(false);
    CHECK(d != NULL, "%s display created", api);
    if (!d) return;
    CHECK(((al_get_display_flags(d) & ALLEGRO_OPENGL) != 0) == is_opengl, "display really uses %s", api);
@@ -1082,8 +1449,13 @@ static void run_display_tests(int api_flag, const char *api, const char *ttf, bo
    if (is_opengl)
       test_gl_user_attr_off();
    else {
-      test_d3d_backup_skip();
-      test_d3d_lean(d3d9ex);
+      if (d3d11) {
+         test_d3d11();
+      }
+      else {
+         test_d3d_backup_skip();
+         test_d3d_lean(d3d9ex);
+      }
    }
    test_idle_cpu();
    al_destroy_display(d);
@@ -1097,6 +1469,22 @@ int main(int argc, char **argv)
 
    SEND_REPEAT_EVENTS = true; GlyphAlignCenter = false; /* symbols exist */
 
+   if (getenv("ICBM_SELFTEST_BENCH")) {
+      double secs = atof(getenv("ICBM_SELFTEST_BENCH"));
+      if (secs <= 0) secs = 10;
+      printf("benchmark, %.0f s each (vsync off, 1280x720)\n", secs);
+      /* ICBM_SELFTEST_BENCH_API=d3d9ex|d3d11|opengl: that one only (memory from process start) */
+      const char *only = getenv("ICBM_SELFTEST_BENCH_API");
+      if (!only || !strcmp(only, "d3d9ex")) bench_api(ALLEGRO_DIRECT3D, false, "Direct3D 9Ex", argv[2], secs);
+      if (!only || !strcmp(only, "d3d11")) bench_api(ALLEGRO_DIRECT3D, true, "Direct3D 11", argv[2], secs);
+      if (!only || !strcmp(only, "opengl")) bench_api(ALLEGRO_OPENGL, false, "OpenGL", argv[2], secs);
+      return 0;
+   }
+   if (getenv("ICBM_SELFTEST_D3D11_ONLY")) {
+      run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 11", argv[2], true, true);
+      printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+      return failures ? 1 : 0;
+   }
    if (getenv("ICBM_SELFTEST_HDR_ONLY")) {
       test_hdr();
       printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
@@ -1113,6 +1501,7 @@ int main(int argc, char **argv)
    test_gl_destroy_waits();
    run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 9Ex (the default)", argv[2], true); /* from here on the process is on 9Ex */
    test_hdr();
+   run_display_tests(ALLEGRO_DIRECT3D, "Direct3D 11", argv[2], true, true);
 
    printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
    return failures ? 1 : 0;

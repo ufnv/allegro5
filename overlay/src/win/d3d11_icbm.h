@@ -1,0 +1,259 @@
+/*
+ *    ICBM extension: Direct3D 11 display driver (experimental).
+ *
+ *    A display driver next to the Direct3D 9 one, picked with
+ *    al_set_new_display_d3d11(true) (or [graphics] driver = d3d11) together
+ *    with ALLEGRO_DIRECT3D. It always runs the programmable pipeline: the
+ *    display's default shader is Allegro's default HLSL shader compiled for
+ *    shader model 4 (D3DCompile in Direct3D 9 compatibility mode), and user
+ *    HLSL shaders written for the Direct3D 9 driver (vs_main / ps_main,
+ *    sampler_state, the technique block ignored) compile the same way.
+ *
+ *    Bitmaps keep no RAM copy (like the Direct3D 9Ex lean bitmaps): a lock
+ *    reads back through a staging texture and an unlock uploads the region.
+ *    Nothing is lost on a device reset in Direct3D 11, so there is no backup.
+ *
+ *    Files: d3d11_disp_icbm.cpp (display, window, swap chain, states,
+ *    drawing, primitives, buffers), d3d11_bmp_icbm.cpp (bitmaps),
+ *    d3d11_shader_icbm.cpp (shaders).
+ */
+
+#ifndef __al_included_allegro5_d3d11_icbm_h
+#define __al_included_allegro5_d3d11_icbm_h
+
+/* As in d3d_hdr_icbm.inc: the Windows SDK's DXGI first; with the DirectX SDK
+ * (June 2010) on the include path its d3d11.h is found next and redefines a
+ * few error codes winerror.h already has (same values). */
+#include <windows.h>
+#ifdef _MSC_VER
+   #pragma warning(push)
+   #pragma warning(disable: 4005)
+#endif
+#include <dxgi1_6.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#ifdef _MSC_VER
+   #pragma warning(pop)
+#endif
+
+/* not in the DirectX SDK (June 2010) headers */
+#define ICBM_D3D_FEATURE_LEVEL_11_1 ((D3D_FEATURE_LEVEL)0xb100)
+
+#include "allegro5/allegro.h"
+#include "allegro5/allegro_direct3d.h"
+#include "allegro5/internal/aintern_bitmap.h"
+#include "allegro5/internal/aintern_display.h"
+#include "allegro5/internal/aintern_shader.h"
+#include "allegro5/internal/aintern_primitives.h"
+#include "allegro5/platform/aintwin.h"
+
+#include <vector>
+#include <string>
+
+#define ICBM_D3D11_MAX_TEX 16
+
+struct ALLEGRO_DISPLAY_D3D11;
+
+typedef struct ALLEGRO_BITMAP_EXTRA_D3D11
+{
+   ID3D11Texture2D *tex;
+   ID3D11ShaderResourceView *srv;
+   ID3D11RenderTargetView *rtv;
+   ID3D11Texture2D *depth_tex;
+   ID3D11DepthStencilView *dsv;
+   DXGI_FORMAT dxgi_format;
+   int texture_format;        /* the Allegro format of tex (may differ from the bitmap's) */
+   bool is_backbuffer;
+   bool mipmaps_dirty;
+   int mip_levels;
+   struct ALLEGRO_DISPLAY_D3D11 *display;
+   /* lock */
+   ID3D11Texture2D *staging;
+   int staging_w, staging_h;
+   unsigned char *lock_buffer; /* the region in texture_format while locked */
+   int lock_pitch;
+} ALLEGRO_BITMAP_EXTRA_D3D11;
+
+/* One constant buffer of a shader stage, with its CPU copy. */
+struct ICBM_D3D11_CBUF
+{
+   ID3D11Buffer *buf;
+   std::vector<unsigned char> data;
+   UINT slot;
+   bool dirty;
+};
+
+/* A variable of a constant buffer. */
+struct ICBM_D3D11_VAR
+{
+   std::string name;
+   int stage;          /* 0 vertex, 1 pixel */
+   int cb;             /* index into cbufs[stage] */
+   UINT offset, size;
+   UINT rows, cols, elements;
+   D3D_SHADER_VARIABLE_CLASS cls;
+   D3D_SHADER_VARIABLE_TYPE type;
+};
+
+/* A texture or sampler binding of a stage. */
+struct ICBM_D3D11_RES
+{
+   std::string name;
+   int stage;
+   D3D_SHADER_INPUT_TYPE type;
+   UINT slot;
+};
+
+struct ICBM_D3D11_LAYOUT
+{
+   const ALLEGRO_VERTEX_DECL *decl;
+   uintptr_t serial;            /* decl->d3d_decl: a number given at creation */
+   ID3D11InputLayout *layout;   /* NULL: the decl cannot feed this shader */
+   bool uses_zero_stream;
+};
+
+typedef struct ALLEGRO_SHADER_D3D11
+{
+   ALLEGRO_SHADER shader;
+   struct ALLEGRO_DISPLAY_D3D11 *display;
+   ID3D11VertexShader *vs;
+   ID3D11PixelShader *ps;
+   ID3DBlob *vs_code;
+   std::vector<ICBM_D3D11_CBUF> *cbufs[2];
+   std::vector<ICBM_D3D11_VAR> *vars;
+   std::vector<ICBM_D3D11_RES> *res;
+   /* D3D9 effects syntax: sampler_state { texture = <tex>; } maps tex -> sampler */
+   std::vector<std::pair<std::string, std::string> > *tex_alias;
+   std::vector<ICBM_D3D11_LAYOUT> *layouts;
+   /* Textures set with al_set_shader_sampler, by stage and slot. */
+   ALLEGRO_BITMAP *user_tex[2][ICBM_D3D11_MAX_TEX];
+   int tex_slot[2];    /* slot of al_tex (the drawn bitmap) per stage, -1 none */
+   int max_slot[2];    /* highest texture/sampler slot per stage, -1 none */
+   /* the driver's per-draw uniforms (ICBM_D3D11_SV_*): index in vars per stage, -1 none */
+   int std_var[7][2];
+} ALLEGRO_SHADER_D3D11;
+
+struct ICBM_D3D11_BLEND_KEY
+{
+   int op, src, dst, aop, asrc, adst, mask;
+   ID3D11BlendState *state;
+};
+
+struct ICBM_D3D11_DEPTH_KEY
+{
+   int test, func, write;
+   ID3D11DepthStencilState *state;
+};
+
+struct ICBM_D3D11_SAMPLER_KEY
+{
+   int filter, wrap_u, wrap_v;
+   ID3D11SamplerState *state;
+};
+
+typedef struct ALLEGRO_DISPLAY_D3D11
+{
+   ALLEGRO_DISPLAY_WIN win_display; /* must be first */
+
+   ID3D11Device *dev;
+   ID3D11DeviceContext *ctx;
+   IDXGISwapChain *swap;
+   D3D_FEATURE_LEVEL level;
+   bool flip_model;
+   bool allow_tearing;
+   int vsync;                      /* ALLEGRO_VSYNC: 0 default, 1 on, 2 off */
+   bool occluded;
+
+   ALLEGRO_BITMAP *backbuffer;
+   DXGI_FORMAT bb_format;
+   int depth_bits;
+
+   /* streaming vertex/index ring buffers */
+   ID3D11Buffer *vb_ring;
+   UINT vb_ring_size, vb_ring_pos;
+   ID3D11Buffer *ib_ring;
+   UINT ib_ring_size, ib_ring_pos;
+   ID3D11Buffer *zero_vb;          /* zeros for vertex inputs a decl lacks */
+
+   ID3D11RasterizerState *rasterizer;
+   std::vector<ICBM_D3D11_BLEND_KEY> *blend_states;
+   std::vector<ICBM_D3D11_DEPTH_KEY> *depth_states;
+   std::vector<ICBM_D3D11_SAMPLER_KEY> *samplers;
+
+   /* current state */
+   ALLEGRO_BITMAP *target;          /* the target as set (may be a sub-bitmap) */
+   ALLEGRO_SHADER_D3D11 *shader;    /* the shader in use */
+   ID3D11BlendState *cur_blend;
+   float cur_blend_factor[4];
+   ID3D11DepthStencilState *cur_depth;
+   D3D11_RECT cur_scissor;
+   /* what is bound, to skip binding it again */
+   ID3D11VertexShader *cur_vs;
+   ID3D11PixelShader *cur_ps;
+   ID3D11InputLayout *cur_layout;
+   int cur_topology;
+   ID3D11Buffer *cur_cb[2][D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+   ID3D11ShaderResourceView *cur_srv[2][ICBM_D3D11_MAX_TEX];
+   ID3D11SamplerState *cur_smp[2][ICBM_D3D11_MAX_TEX];
+   bool zero_bound;
+} ALLEGRO_DISPLAY_D3D11;
+
+/* d3d11_disp_icbm.cpp */
+ALLEGRO_DISPLAY_D3D11 *_al_d3d11_display_of(ALLEGRO_BITMAP *bitmap);
+void _al_d3d11_flush(ALLEGRO_DISPLAY_D3D11 *d);
+ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bmp);
+void _al_d3d11_apply_scissor(ALLEGRO_DISPLAY_D3D11 *d);
+bool _al_d3d11_is_d3d11_display(ALLEGRO_DISPLAY *display);
+
+/* d3d11_bmp_icbm.cpp */
+ALLEGRO_BITMAP *_al_d3d11_create_bitmap(ALLEGRO_DISPLAY *d, int w, int h, int format, int flags);
+ALLEGRO_BITMAP *_al_d3d11_create_backbuffer(ALLEGRO_DISPLAY_D3D11 *d);
+bool _al_d3d11_backbuffer_attach(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_backbuffer_detach(ALLEGRO_DISPLAY_D3D11 *d);
+void _al_d3d11_destroy_bitmap_resources(ALLEGRO_BITMAP *bitmap);
+ALLEGRO_BITMAP_INTERFACE *_al_bitmap_d3d11_driver(void);
+DXGI_FORMAT _al_d3d11_dxgi_format(ALLEGRO_DISPLAY_D3D11 *d, int format, int *texture_format);
+bool _al_d3d11_bitmap_depth(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP *bitmap);
+
+static inline ALLEGRO_BITMAP_EXTRA_D3D11 *_al_d3d11_extra(ALLEGRO_BITMAP *bitmap)
+{
+   if (bitmap->parent)
+      bitmap = bitmap->parent;
+   return (ALLEGRO_BITMAP_EXTRA_D3D11 *)bitmap->extra;
+}
+
+enum { ICBM_D3D11_SV_PROJVIEW, ICBM_D3D11_SV_USE_TEX, ICBM_D3D11_SV_USE_TEX_MATRIX, ICBM_D3D11_SV_TEX_MATRIX,
+   ICBM_D3D11_SV_ALPHA_TEST, ICBM_D3D11_SV_ALPHA_FUNC, ICBM_D3D11_SV_ALPHA_VAL };
+
+/* Binding caches: forget the textures (a new render target unbinds its own
+ * views) or everything. */
+static inline void _al_d3d11_forget_textures(ALLEGRO_DISPLAY_D3D11 *d)
+{
+   memset(d->cur_srv, 0xFF, sizeof(d->cur_srv));
+}
+
+static inline void _al_d3d11_forget_bindings(ALLEGRO_DISPLAY_D3D11 *d)
+{
+   d->cur_vs = (ID3D11VertexShader *)(intptr_t)-1;
+   d->cur_ps = (ID3D11PixelShader *)(intptr_t)-1;
+   d->cur_layout = (ID3D11InputLayout *)(intptr_t)-1;
+   d->cur_topology = -1;
+   memset(d->cur_cb, 0xFF, sizeof(d->cur_cb));
+   memset(d->cur_srv, 0xFF, sizeof(d->cur_srv));
+   memset(d->cur_smp, 0xFF, sizeof(d->cur_smp));
+   d->zero_bound = false;
+   d->cur_blend = NULL;
+   d->cur_depth = NULL;
+}
+
+/* d3d11_shader_icbm.cpp */
+ALLEGRO_SHADER *_al_create_shader_d3d11(ALLEGRO_SHADER_PLATFORM platform);
+void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D11 *s,
+   ALLEGRO_BITMAP *texture, const float *tex_matrix);
+ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D11 *s,
+   const ALLEGRO_VERTEX_DECL *decl, bool *uses_zero_stream);
+pD3DCompile _al_d3d11_compiler(void);
+
+#endif
+
+/* vim: set sts=3 sw=3 et: */

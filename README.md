@@ -84,6 +84,7 @@ code, so they can use its `static` helpers and need no CMake changes.
 | 19 | OpenGL without vertex array objects: the bitmap vertex cache (`ogl_flush_vertex_cache`) uses a VAO only when `glGenVertexArrays` and `glBindVertexArray` exist, client-side attribute arrays otherwise. With the programmable pipeline and no `ALLEGRO_OPENGL_3_0`, WGL makes a plain `wglCreateContext` context; under Wine/CrossOver on macOS that is the legacy GL 2.1 one, without VAOs, and the first text draw called through a NULL pointer (1.2.0 beta 1 player crash). Windows drivers give a compatibility context with VAOs: same result there | every OpenGL draw of bitmaps and text (`Config::ForceOpenGL`) | – | `src/opengl/ogl_draw.c` |
 | 20 | Direct3D: a failed `D3DXCreateEffect` without an error buffer no longer crashes. D3DX gives none when it cannot load its compiler (`d3dcompiler_NN.dll` missing, 32-bit or damaged: a player's new PC returned HRESULT 0x800700C1, and `hlsl_attach_shader_source` read the NULL buffer at display creation). The shader now fails with a message and the HRESULT in the log, so `al_create_display` returns NULL and ICBM shows its DirectX runtime message | display creation (`Video::InitSplash`), every HLSL shader | – | `src/win/d3d_shader.cpp` |
 | 21 | Direct3D 9Ex by default and lean bitmaps. Upstream keeps two RAM copies of every video bitmap besides its texture, `bitmap->memory` and the `D3DPOOL_SYSTEMMEM` system texture (all locks go through it, a lost device's textures are filled again from it), and managed vertex/index buffers keep one more: ~3 GB in ICBM's big wars. `al_set_new_display_d3d9ex(bool)` (default true) switches the Direct3D object to 9Ex for the first display, HDR or not; if no display can be made on 9Ex, plain Direct3D 9 (and HDR off) for good. `al_get_d3d9ex()` tells which. A **lean** bitmap (9Ex: every uncompressed one; plain D3D9: `ALLEGRO_NO_PRESERVE_TEXTURE` ones, never refilled anyway) has no `bitmap->memory` and a system texture only while locked: made at the lock (filled from the texture by `GetRenderTargetData` unless the lock writes all of it, since a new system texture uploads as a whole), let go at the unlock after the bitmap's first lock, kept from the second (glyph sheets, atlases updated every frame). Its texture is cleared when made (as upstream's upload of a zeroed system texture left it), the flip backs it up no more, and an exclusive-fullscreen resize leaves it cleared. On 9Ex a reset releases and refills no texture (9Ex keeps the default pool). Stream and dynamic buffers on 9Ex are `D3DUSAGE_DYNAMIC`, and a write-only lock of a whole one `D3DLOCK_DISCARD`s it (a default-pool buffer the GPU still reads made the lock wait) | `graph/VIDEO.CPP` (`RequestHDR`: `Renderer direct3d9` = `al_set_new_display_d3d9ex(false)`; the Fatal.txt line "Display created with Direct3D 9Ex renderer"); every texture and stream/dynamic buffer | `src/win/d3d_bmp_icbm.inc` | `allegro_direct3d.h`, `aintern_direct3d.h`, `d3d_bmp.cpp`, `d3d_disp.cpp`, `d3d_hdr_icbm.inc`, `d3d_disp_icbm.inc` |
+| 22 | Direct3D 11 display driver (experimental, branch `icbm-d3d11`). `al_set_new_display_d3d11(true)` with `ALLEGRO_DIRECT3D` (or `[graphics] driver = d3d11` in allegro5.cfg) picks it; a display it cannot make (no `d3d11.dll`, no `d3dcompiler_47.dll`, no feature level 10.0) is made by the Direct3D 9 driver. `al_get_display_d3d11`, `al_get_d3d11_device/context/texture` (`void *`). Always the programmable pipeline: the default shader is Allegro's default HLSL, and HLSL written for the Direct3D 9 driver compiles unchanged (D3DCompile in D3D9 compatibility mode for shader model 5 / 4.x, `vs_main`/`ps_main`, row-major matrices, a technique block ignored); uniforms are found by reflection in every constant buffer of both stages, `al_set_shader_sampler` also by the texture a `sampler_state` names. Bitmaps are one texture each with no RAM copy (locks through a staging texture, unlocks by `UpdateSubresource`), mipmaps by `GenerateMips`, bitmap depth buffers, BC1-3 for the DXT formats. The window has its own thread as with WGL; `ALLEGRO_FULLSCREEN` becomes a fullscreen window; flip-model swap chain with tearing allowed when vsync is off (`[d3d11] swap_effect`, `buffers`, `debug` in allegro5.cfg). Fans and loops are drawn from built indices; vertex inputs a decl lacks read zeros; buffers unlocked on another thread are uploaded before the next draw. The Direct3D 9 getters and the HDR hooks answer NULL/false for it | nothing yet | `src/win/d3d11_icbm.h`, `d3d11_disp_icbm.cpp`, `d3d11_bmp_icbm.cpp`, `d3d11_shader_icbm.cpp` | `allegro_direct3d.h`, `aintern_shader.h`, `aintwin.h`, `FileList.cmake`, `shader.c`, `wsystem.c`, `d3d_bmp.cpp`, `d3d_disp.cpp`, `d3d_hdr_icbm.inc` |
 
 Conflict hints: topic 4 (`ttf.c`) is the usual one. Take upstream's new code,
 then turn every 2 px border literal into `BORDER_SIZE` (`+ 2` → `+ BORDER_SIZE`,
@@ -164,6 +165,13 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
 
 ## Notes for ICBM
 
+- Direct3D 11 (topic 22) is not used by ICBM yet. What it would take: ICBM's
+  `al_get_d3d_device` uses (NULL there), `Renderer d3d11` choosing
+  `al_set_new_display_d3d11(true)`, its effect shaders checked under
+  D3DCompile (all `*_v`/`*_f` pairs but `water_effect` compile as they are),
+  sampler states of `sampler_state` blocks (the driver takes filtering and
+  wrapping from the bitmap), no HDR path on Direct3D 11 yet, and the alpha test
+  only through shaders that read `al_alpha_test`.
 - Direct3D 9Ex is the default (topic 21). `Renderer direct3d9` in ICBM.CFG
   ("Legacy Direct3D 9" in ICBM_CFG.exe) keeps plain Direct3D 9: its preserved
   bitmaps keep both RAM copies, and it has no HDR. A lean bitmap's pixels are
@@ -280,3 +288,25 @@ near black (0..12; not a regression: the same with topic 21 only). Run it with t
 plain Direct3D 9 devices cannot be created and screen pixels cannot be read.
 `set ICBM_SELFTEST_HDR_ONLY=1`
 runs only this part.
+
+Then a **Direct3D 11** display (topic 22): the common checks above, then the
+driver's own: device and context, the Direct3D 9 getters answering NULL, clear
+and backbuffer read-back, render to texture, bitmaps drawn plain, flipped,
+from a sub-bitmap, tinted and scaled, held drawing, clipping of draws and
+clears, a sub-bitmap target, partial locks in another format and a whole
+write-only lock, a fan, a line loop, circles and lines, vertex and index
+buffers (also a buffer drawn as a fan), a custom decl with pixel texture
+coordinates (also from a sub-bitmap) and one without colour, a D3D9-style
+HLSL shader with float and vector uniforms and a second texture set by its
+`sampler_state` name, mipmaps, a bitmap depth buffer, a resize and drawing
+after a flip. `set ICBM_SELFTEST_D3D11_ONLY=1` runs only this part; with
+`[d3d11] debug = true` in an allegro5.cfg next to the exe it runs under the
+debug layer (no message as of topic 22).
+
+`set ICBM_SELFTEST_BENCH=<seconds>` instead draws one scene (20000 held
+sprites from an atlas, 2000 lines, 200 filled circles, 50 lines of text,
+1280x720, vsync off) on Direct3D 9Ex, Direct3D 11 and OpenGL and prints the
+frames a second and private memory; `ICBM_SELFTEST_BENCH_API=d3d9ex`,
+`d3d11` or `opengl` runs one of them in its own process. SMALL-TESTER (Arc
+B390, Nov 24 2026): Direct3D 9Ex 211 fps / 117 MB, Direct3D 11 375 fps / 71 MB,
+OpenGL 329 fps / 135 MB.
