@@ -10,6 +10,7 @@ from ctypes import c_void_p, c_char_p, c_size_t, c_uint, POINTER, byref
 HLSL = sys.argv[1] if len(sys.argv) > 1 else r'C:\Users\Vi\Documents\Temp\Remember\ICBM\shaders\HLSL'
 DETAIL = "#ifndef TERRAIN_DETAIL\n#define TERRAIN_DETAIL 1\n#endif\n"
 NIGHT = "#ifndef DAY_NIGHT\n#define DAY_NIGHT 1\n#endif\n"
+UNDERLAY = "#ifndef MAP_UNDERLAY\n#define MAP_UNDERLAY 1\n#endif\n"
 PAIRS = [
     ("relief_overlay_f", "relief_overlay_v", ""), ("map_normal_lights", "ext_vertex_min", ""),
     ("occupation_area_f", "occupation_area_v", ""), ("ee_material", "ext_vertex_ee_material", ""),
@@ -19,6 +20,7 @@ PAIRS = [
     ("fbx_f", "fbx_v", "#define UNITS_SUN_AS_MAPS\n"), ("fbx_f", "fbx_v", ""),
     ("water_effect_f", "water_effect_v_mod", ""), ("water_effect_f", "water_effect_v_mod", DETAIL),
     ("water_effect_f", "water_effect_v_mod", NIGHT), ("water_effect_f", "water_effect_v_mod", DETAIL + NIGHT),
+    ("water_effect_f", "water_effect_v_mod", UNDERLAY), ("water_effect_f", "water_effect_v_mod", UNDERLAY + NIGHT),
     ("simple_tr", "ext_vertex_tr", ""), ("simple_border", "ext_vertex_border", ""),
     ("simple_default", "ext_vertex_ee", ""), ("ScalableText_f", "ScalableText_v", ""),
     ("shadow_mask_obj_f_s", "ext_vertex_ee_skorch", ""), ("border_edges", "ext_vertex_border_edges", ""),
