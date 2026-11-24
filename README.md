@@ -175,8 +175,14 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
   driver, which the self-test's `ICBM_SELFTEST_SHADERS=<list>` builds: 39
   build with their alpha variants; `ext_vertex_min` is missing from the data
   for D3D9 too). The ICBM branch `d3d11-renderer` adds `Renderer direct3d11`;
-  SAVE1 on SMALL-TESTER draws as on Direct3D 9Ex there (41 against 65 frames a
-  second in an RDP session, not tuned yet). Sampler states and the alpha test work as on D3D9. The
+  SAVE1 on SMALL-TESTER draws as on Direct3D 9Ex there, at about 80 frames a
+  second against 9Ex's 63-72 in an RDP session (33 before whole write-only
+  locks of dynamic buffers mapped a DYNAMIC buffer: ICBM's explosion and scorch
+  mark buffers, locked whole every frame, were uploaded whole on unlock, 43 %
+  of the main thread). A shader variable takes no more than its own components
+  (ICBM sets a float2 from 3 floats; the third drew the sea white), and a value
+  written as it is costs no flush. `ICBM_D3D11_DUMP=<variable>` in the
+  environment writes a shader's variables and bindings to `d3d11_dump.txt`. Sampler states and the alpha test work as on D3D9. The
   game itself still calls the D3D9 device in a few places (device-lost
   watcher, the shadow depth surfaces, the glyph texture size, the adapter
   lookup) that need a Direct3D 11 branch. HDR works there as with topic 11, so
@@ -314,7 +320,9 @@ bitmap's wrap and filter, the alpha test (GREATER, EQUAL, through a user
 shader with its uniform kept, through a shader returning a struct, ALWAYS,
 off), textures and samplers numbered apart (each texture at its own sampler),
 the `register(s1) = sampler_state` form, locks from a worker thread without a
-display while the main thread holds batched quads, mipmaps, a bitmap depth buffer, a resize and drawing
+display while the main thread holds batched quads, dynamic vertex and index
+buffers locked whole every frame and a partial lock after them keeping the
+rest, mipmaps, a bitmap depth buffer, a resize and drawing
 after a flip. Then a Direct3D 11 display with HDR (scRGB): the levels and
 their override, the FP16 backbuffer (`ABGR_F32`) while new bitmaps stay SDR,
 additive blending, vertex colours and uniforms (COLOR0, TEXCOORD1) above 1.0,

@@ -53,6 +53,7 @@ static void d3d11_unuse_shader(ALLEGRO_SHADER *shader, ALLEGRO_DISPLAY *display)
 static void d3d11_destroy_shader(ALLEGRO_SHADER *shader);
 static void d3d11_on_lost_device(ALLEGRO_SHADER *shader);
 static void d3d11_on_reset_device(ALLEGRO_SHADER *shader);
+static unsigned name_hash(const char *name);
 static bool d3d11_set_shader_sampler(ALLEGRO_SHADER *shader, const char *name, ALLEGRO_BITMAP *bitmap, int unit);
 static bool d3d11_set_shader_matrix(ALLEGRO_SHADER *shader, const char *name, const ALLEGRO_TRANSFORM *matrix);
 static bool d3d11_set_shader_int(ALLEGRO_SHADER *shader, const char *name, int i);
@@ -370,6 +371,7 @@ static bool reflect(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code, int stage)
             v->GetDesc(&vd);
             v->GetType()->GetDesc(&td);
             var.name = vd.Name;
+            var.hash = name_hash(vd.Name);
             var.stage = stage;
             var.cb = cb_index;
             var.offset = vd.StartOffset;
@@ -1246,6 +1248,16 @@ static void d3d11_on_lost_device(ALLEGRO_SHADER *shader) { (void)shader; }
 static void d3d11_on_reset_device(ALLEGRO_SHADER *shader) { (void)shader; }
 
 
+/* FNV-1a */
+static unsigned name_hash(const char *name)
+{
+   unsigned h = 2166136261u;
+   for (; *name; name++)
+      h = (h ^ (unsigned char)*name) * 16777619u;
+   return h;
+}
+
+
 static void flush_if_current(ALLEGRO_SHADER_D3D11 *s)
 {
    if (s->display && s->display->shader == s)
@@ -1253,48 +1265,61 @@ static void flush_if_current(ALLEGRO_SHADER_D3D11 *s)
 }
 
 
-/* Writes `count` 4-byte values per element into every variable named `name`. */
+/* Writes `count` 4-byte values per element into every variable named `name`.
+ * The game sets the same values again and again, and on whatever shader is
+ * current: the batched vertices are flushed and the buffer marked for upload
+ * only when a value changes (D3D9's effect did no work for those either). */
 static bool write_var(ALLEGRO_SHADER_D3D11 *s, const char *name, const void *src,
    int comps, int num_elems, bool matrix)
 {
-   bool found = false;
+   bool found = false, flushed = false;
+   unsigned h = name_hash(name);
    size_t i;
 
-   flush_if_current(s);
    for (i = 0; i < s->vars->size(); i++) {
       ICBM_D3D11_VAR &v = (*s->vars)[i];
-      ICBM_D3D11_CBUF &cb = (*s->cbufs[v.stage])[v.cb];
-      int n, elems;
-      if (v.name != name)
+      int n, elems, count;
+      if (v.hash != h || v.name != name)
          continue;
+      ICBM_D3D11_CBUF &cb = (*s->cbufs[v.stage])[v.cb];
       found = true;
       elems = v.elements > 0 ? (int)v.elements : 1;
-      if (num_elems > elems)
-         num_elems = elems;
-      if (matrix) {
-         /* row-major float4x4 (or smaller), 16 bytes a row */
-         UINT r;
-         for (n = 0; n < num_elems; n++) {
-            const float *m = (const float *)src + n * 16;
-            for (r = 0; r < v.rows && r < 4; r++) {
-               UINT off = v.offset + n * 16 * v.rows + r * 16;
-               UINT bytes = (v.cols < 4 ? v.cols : 4) * 4;
-               if (off + bytes <= cb.data.size())
-                  memcpy(&cb.data[off], m + r * 4, bytes);
+      count = num_elems > elems ? elems : num_elems;
+      for (n = 0; n < count; n++) {
+         UINT r, rows = matrix ? (v.rows < 4 ? v.rows : 4) : 1;
+         for (r = 0; r < rows; r++) {
+            UINT off, bytes;
+            const char *from;
+            if (matrix) {
+               /* row-major float4x4 (or smaller), 16 bytes a row */
+               off = v.offset + n * 16 * v.rows + r * 16;
+               bytes = (v.cols < 4 ? v.cols : 4) * 4;
+               from = (const char *)((const float *)src + n * 16 + r * 4);
             }
-         }
-      }
-      else {
-         for (n = 0; n < num_elems; n++) {
-            /* array elements start on a 16 byte register */
-            UINT off = v.offset + (v.elements > 0 ? n * 16 : 0);
-            UINT bytes = (UINT)comps * 4;
+            else {
+               /* array elements start on a 16 byte register; no more than
+                * the variable's own components (ICBM sets a float2 from 3
+                * floats: the third went into the next variable, D3D9's
+                * effect dropped it) */
+               UINT limit = (v.elements > 0 || v.rows <= 1) ? v.cols * 4 : v.size;
+               off = v.offset + (v.elements > 0 ? n * 16 : 0);
+               bytes = (UINT)comps * 4;
+               if (bytes > limit)
+                  bytes = limit;
+               from = (const char *)src + n * comps * 4;
+            }
             if (off + bytes > cb.data.size())
                break;
-            memcpy(&cb.data[off], (const char *)src + n * comps * 4, bytes);
+            if (memcmp(&cb.data[off], from, bytes) == 0)
+               continue;
+            if (!flushed) {
+               flush_if_current(s);
+               flushed = true;
+            }
+            memcpy(&cb.data[off], from, bytes);
+            cb.dirty = true;
          }
       }
-      cb.dirty = true;
    }
    return found;
 }
@@ -1405,6 +1430,96 @@ static ID3D11ShaderResourceView *srv_of(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITMAP
 }
 
 
+/* Diagnostics: with ICBM_D3D11_DUMP=<variable name> in the environment, a
+ * shader having that variable writes its variables (the values its next draw
+ * uses), its bindings and the drawn bitmap to d3d11_dump.txt in the working
+ * folder, at its first draw and then at most every 15 seconds, 8 times. */
+static void dump_shader(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D11 *s, ALLEGRO_BITMAP *texture)
+{
+   static int state = -1;          /* -1 not read, 0 off, 1 on */
+   static char want[128];
+   static double next_time[2] = { 0, 0 };
+   static int count = 0;
+   size_t i;
+   int st;
+   FILE *f;
+   (void)d;
+
+   if (state < 0) {
+      const char *e = getenv("ICBM_D3D11_DUMP");
+      state = (e && *e) ? 1 : 0;
+      if (state)
+         snprintf(want, sizeof(want), "%s", e);
+   }
+   if (state == 0 || count >= 8)
+      return;
+   for (i = 0; i < s->vars->size(); i++) {
+      if ((*s->vars)[i].name == want)
+         break;
+   }
+   if (i == s->vars->size())
+      return;
+   if (al_get_time() < next_time[0])
+      return;
+   next_time[0] = al_get_time() + 15.0;
+   count++;
+   f = fopen("d3d11_dump.txt", "a");
+   if (!f)
+      return;
+   fprintf(f, "=== dump %d at %.1f s, shader %p, drawn bitmap %p", count, al_get_time(), (void *)s, (void *)texture);
+   if (texture)
+      fprintf(f, " %dx%d format %d", al_get_bitmap_width(texture), al_get_bitmap_height(texture), al_get_bitmap_format(texture));
+   fprintf(f, ", alpha test %d func %d value %d\n", ((ALLEGRO_DISPLAY *)d)->render_state.alpha_test,
+      ((ALLEGRO_DISPLAY *)d)->render_state.alpha_function, ((ALLEGRO_DISPLAY *)d)->render_state.alpha_test_value);
+   for (i = 0; i < s->vars->size(); i++) {
+      ICBM_D3D11_VAR &v = (*s->vars)[i];
+      ICBM_D3D11_CBUF &cb = (*s->cbufs[v.stage])[v.cb];
+      UINT n, words = v.size / 4;
+      if (words > 24)
+         words = 24;
+      fprintf(f, "%s %s cb%u+%u size %u %ux%u[%u] type %d:", v.stage ? "ps" : "vs", v.name.c_str(), cb.slot, v.offset,
+         v.size, v.rows, v.cols, v.elements, (int)v.type);
+      for (n = 0; n < words && v.offset + n * 4 + 4 <= cb.data.size(); n++) {
+         float fv;
+         int iv;
+         memcpy(&fv, &cb.data[v.offset + n * 4], 4);
+         memcpy(&iv, &cb.data[v.offset + n * 4], 4);
+         if (v.type == D3D_SVT_FLOAT)
+            fprintf(f, " %g", fv);
+         else
+            fprintf(f, " %d", iv);
+      }
+      fprintf(f, "%s\n", cb.dirty ? " (dirty)" : "");
+   }
+   for (st = 0; st < 2; st++) {
+      for (i = 0; i < s->bindings->size(); i++) {
+         ICBM_D3D11_BINDING &bd = (*s->bindings)[i];
+         ALLEGRO_BITMAP *b;
+         if (bd.stage != st)
+            continue;
+         b = (*s->user_bmp)[bd.name];
+         if (bd.name == s->drawn && texture && !(s->drawn_guess && b))
+            b = texture;
+         fprintf(f, "%s bind %s t%d s%d info %d bitmap %p", st ? "ps" : "vs", (*s->bind_names)[bd.name].c_str(),
+            bd.tex_slot, bd.smp_slot, bd.info, (void *)b);
+         if (b)
+            fprintf(f, " %dx%d format %d", al_get_bitmap_width(b), al_get_bitmap_height(b), al_get_bitmap_format(b));
+         if (bd.info >= 0) {
+            ICBM_D3D11_SAMPLER_INFO &si = (*s->samplers)[bd.info];
+            fprintf(f, " sampler %s texture %s address %d %d filter %d %d %d", si.sampler.c_str(), si.texture.c_str(),
+               si.address_u, si.address_v, si.min, si.mag, si.mip);
+         }
+         fprintf(f, "\n");
+      }
+   }
+   for (i = 0; i < s->res->size(); i++) {
+      ICBM_D3D11_RES &r = (*s->res)[i];
+      fprintf(f, "res %s %s type %d slot %u\n", r.stage ? "ps" : "vs", r.name.c_str(), (int)r.type, r.slot);
+   }
+   fclose(f);
+}
+
+
 /* Sets the shader, its per-draw uniforms, constant buffers, textures and
  * samplers, binding only what changed. `texture` is the drawn bitmap
  * (al_tex), `tex_matrix` its texture matrix (NULL: texture coordinates as
@@ -1512,6 +1627,7 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
          }
       }
    }
+   dump_shader(d, s, texture);
 }
 
 

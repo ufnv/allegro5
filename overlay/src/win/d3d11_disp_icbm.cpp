@@ -53,7 +53,14 @@ typedef struct D3D11_WINDOW_PARAMETERS {
 
 /* A vertex or index buffer: the D3D11 buffer, a CPU copy for read-write
  * vertex buffers and every index buffer, and uploads waiting for the drawing
- * thread (an unlock on a thread without the display). */
+ * thread (an unlock on a thread without the display).
+ * A write-only lock of the whole buffer (ICBM's explosion and scorch mark
+ * buffers, tens of MB a frame, locked whole and written while drawn from the
+ * other ones) maps a DYNAMIC twin with WRITE_DISCARD and hands its memory out,
+ * as D3D9's lock does: no copies. Draws use the one written last (`active`).
+ * The DEFAULT buffer of a DYNAMIC buffer without initial data is made at its
+ * first lock of another kind (or draw), so one only ever locked whole has no
+ * DEFAULT buffer. */
 struct ICBM_D3D11_PENDING
 {
    UINT offset;
@@ -63,10 +70,16 @@ struct ICBM_D3D11_PENDING
 struct ICBM_D3D11_BUFFER
 {
    ALLEGRO_DISPLAY_D3D11 *d;
-   ID3D11Buffer *buf;
+   ID3D11Buffer *buf;      /* DEFAULT (NULL until needed, see above) */
+   ID3D11Buffer *dyn;      /* DYNAMIC twin for whole write-only locks, NULL until one */
+   ID3D11Buffer *active;   /* the one drawn from */
+   UINT bind;
    unsigned char *shadow;
    unsigned char *temp;
    UINT bytes;
+   bool dynamic;           /* made DYNAMIC or STREAM: whole write-only locks map dyn */
+   bool mapped;            /* dyn is mapped (a whole write-only lock) */
+   bool shadow_stale;      /* dyn was written directly: the CPU copy is older */
    std::vector<ICBM_D3D11_PENDING> pending;
 };
 
@@ -866,32 +879,64 @@ static bool d3d11_create_vertex_decl(ALLEGRO_DISPLAY *display, ALLEGRO_VERTEX_DE
 
 /* --- vertex and index buffers ---------------------------------------- */
 
-static ICBM_D3D11_BUFFER *create_buffer(ALLEGRO_DISPLAY_D3D11 *d, const void *initial, UINT bytes, UINT bind, bool shadow)
+static bool make_default(ICBM_D3D11_BUFFER *b)
 {
-   ICBM_D3D11_BUFFER *b = new ICBM_D3D11_BUFFER();
    D3D11_BUFFER_DESC bd;
    D3D11_SUBRESOURCE_DATA init;
 
+   if (b->buf)
+      return true;
+   memset(&bd, 0, sizeof(bd));
+   bd.ByteWidth = b->bytes ? b->bytes : 16;
+   bd.Usage = D3D11_USAGE_DEFAULT;
+   bd.BindFlags = b->bind;
+   init.pSysMem = b->shadow;
+   init.SysMemPitch = 0;
+   init.SysMemSlicePitch = 0;
+   if (FAILED(b->d->dev->CreateBuffer(&bd, (b->shadow && b->bytes) ? &init : NULL, &b->buf)))
+      return false;
+   if (!b->active)
+      b->active = b->buf;
+   return true;
+}
+
+static ICBM_D3D11_BUFFER *create_buffer(ALLEGRO_DISPLAY_D3D11 *d, const void *initial, UINT bytes, UINT bind, bool shadow,
+   bool dynamic)
+{
+   ICBM_D3D11_BUFFER *b = new ICBM_D3D11_BUFFER();
+
    b->d = d;
    b->buf = NULL;
+   b->dyn = NULL;
+   b->active = NULL;
+   b->bind = bind;
    b->shadow = NULL;
    b->temp = NULL;
    b->bytes = bytes;
-   memset(&bd, 0, sizeof(bd));
-   bd.ByteWidth = bytes ? bytes : 16;
-   bd.Usage = D3D11_USAGE_DEFAULT;
-   bd.BindFlags = bind;
-   init.pSysMem = initial;
-   init.SysMemPitch = 0;
-   init.SysMemSlicePitch = 0;
-   if (FAILED(d->dev->CreateBuffer(&bd, (initial && bytes) ? &init : NULL, &b->buf))) {
-      delete b;
-      return NULL;
-   }
+   b->dynamic = dynamic;
+   b->mapped = false;
+   b->shadow_stale = false;
    if (shadow) {
       b->shadow = (unsigned char *)al_calloc(1, bytes ? bytes : 16);
       if (initial && bytes)
          memcpy(b->shadow, initial, bytes);
+   }
+   if (!dynamic || (initial && bytes)) {
+      D3D11_BUFFER_DESC bd;
+      D3D11_SUBRESOURCE_DATA init;
+      memset(&bd, 0, sizeof(bd));
+      bd.ByteWidth = bytes ? bytes : 16;
+      bd.Usage = D3D11_USAGE_DEFAULT;
+      bd.BindFlags = bind;
+      init.pSysMem = initial;
+      init.SysMemPitch = 0;
+      init.SysMemSlicePitch = 0;
+      if (FAILED(d->dev->CreateBuffer(&bd, (initial && bytes) ? &init : NULL, &b->buf))) {
+         al_free(b->shadow);
+         delete b;
+         return NULL;
+      }
+      b->active = b->buf;
    }
    return b;
 }
@@ -900,8 +945,12 @@ static void destroy_buffer(ICBM_D3D11_BUFFER *b)
 {
    if (!b)
       return;
+   if (b->mapped)
+      b->d->ctx->Unmap(b->dyn, 0);
    if (b->buf)
       b->buf->Release();
+   if (b->dyn)
+      b->dyn->Release();
    al_free(b->shadow);
    al_free(b->temp);
    delete b;
@@ -914,7 +963,30 @@ static void *lock_buffer(_AL_BUFFER_COMMON *common)
 
    if (!b)
       return NULL;
+   if (b->dynamic && common->lock_flags == ALLEGRO_LOCK_WRITEONLY && common->lock_offset == 0 && common->lock_length == (int)b->bytes &&
+         b->bytes > 0) {
+      /* the whole buffer written: its DYNAMIC twin's memory (multithread
+       * protected context: any thread may map it) */
+      D3D11_MAPPED_SUBRESOURCE m;
+      if (!b->dyn) {
+         D3D11_BUFFER_DESC bd;
+         memset(&bd, 0, sizeof(bd));
+         bd.ByteWidth = b->bytes;
+         bd.Usage = D3D11_USAGE_DYNAMIC;
+         bd.BindFlags = b->bind;
+         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+         if (FAILED(b->d->dev->CreateBuffer(&bd, NULL, &b->dyn)))
+            b->dyn = NULL;
+      }
+      if (b->dyn && SUCCEEDED(b->d->ctx->Map(b->dyn, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+         b->mapped = true;
+         common->locked_memory = m.pData;
+         return m.pData;
+      }
+   }
    if (b->shadow) {
+      if (b->shadow_stale && !(common->lock_flags & ALLEGRO_LOCK_WRITEONLY))
+         ALLEGRO_WARN("buffer read after a whole write-only lock: the CPU copy is older\n");
       p = b->shadow + common->lock_offset;
    }
    else {
@@ -926,11 +998,27 @@ static void *lock_buffer(_AL_BUFFER_COMMON *common)
    return p;
 }
 
+/* The DEFAULT buffer, made if needed, holding what is drawn now: after
+ * whole write-only locks of the DYNAMIC twin, a copy of it on the GPU (a
+ * partial lock then keeps the rest, as D3D9's does). Drawing thread only. */
+static bool default_current(ICBM_D3D11_BUFFER *b)
+{
+   if (!make_default(b))
+      return false;
+   if (b->active == b->dyn && b->dyn && !b->mapped && b->dyn != b->buf) {
+      b->d->ctx->CopyResource(b->buf, b->dyn);
+      b->active = b->buf;
+   }
+   return true;
+}
+
 static void apply_pending(ICBM_D3D11_BUFFER *b)
 {
    size_t i;
 
    if (b->pending.empty())
+      return;
+   if (!default_current(b))
       return;
    EnterCriticalSection(&buffer_cs);
    for (i = 0; i < b->pending.size(); i++) {
@@ -941,6 +1029,7 @@ static void apply_pending(ICBM_D3D11_BUFFER *b)
       b->d->ctx->UpdateSubresource(b->buf, 0, &box, &p.data[0], 0, 0);
    }
    b->pending.clear();
+   b->active = b->buf;
    LeaveCriticalSection(&buffer_cs);
 }
 
@@ -952,16 +1041,25 @@ static void unlock_buffer(_AL_BUFFER_COMMON *common)
 
    if (!b)
       return;
+   if (b->mapped) {
+      b->d->ctx->Unmap(b->dyn, 0);
+      b->mapped = false;
+      b->active = b->dyn;
+      b->shadow_stale = true;
+      common->locked_memory = NULL;
+      return;
+   }
    off = common->lock_offset;
    len = common->lock_length;
    if (!(common->lock_flags & ALLEGRO_LOCK_READONLY) && len > 0) {
       src = b->shadow ? b->shadow + off : b->temp;
-      if (al_get_current_display() == (ALLEGRO_DISPLAY *)b->d) {
+      if (al_get_current_display() == (ALLEGRO_DISPLAY *)b->d && default_current(b)) {
          D3D11_BOX box;
          apply_pending(b);
          box.left = off; box.right = off + len;
          box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
          b->d->ctx->UpdateSubresource(b->buf, 0, &box, src, 0, 0);
+         b->active = b->buf;
       }
       else {
          /* another thread: uploaded by the drawing thread before the next draw */
@@ -985,12 +1083,11 @@ static bool d3d11_create_vertex_buffer(ALLEGRO_VERTEX_BUFFER *buf, const void *i
    ALLEGRO_DISPLAY *disp = al_get_current_display();
    int stride = buf->decl ? buf->decl->stride : (int)sizeof(ALLEGRO_VERTEX);
    ICBM_D3D11_BUFFER *b;
-   (void)flags;
 
    if (!al_get_display_d3d11(disp))
       return false;
    b = create_buffer((ALLEGRO_DISPLAY_D3D11 *)disp, initial_data, (UINT)(num_vertices * stride),
-      D3D11_BIND_VERTEX_BUFFER, !buf->common.write_only);
+      D3D11_BIND_VERTEX_BUFFER, !buf->common.write_only, (flags & (ALLEGRO_PRIM_BUFFER_DYNAMIC | ALLEGRO_PRIM_BUFFER_STREAM)) != 0);
    if (!b)
       return false;
    buf->common.handle = (uintptr_t)b;
@@ -1002,13 +1099,12 @@ static bool d3d11_create_index_buffer(ALLEGRO_INDEX_BUFFER *buf, const void *ini
 {
    ALLEGRO_DISPLAY *disp = al_get_current_display();
    ICBM_D3D11_BUFFER *b;
-   (void)flags;
 
    if (!al_get_display_d3d11(disp))
       return false;
    /* a CPU copy always: fans and loops are drawn from rebuilt indices */
    b = create_buffer((ALLEGRO_DISPLAY_D3D11 *)disp, initial_data, (UINT)(num_indices * buf->index_size),
-      D3D11_BIND_INDEX_BUFFER, true);
+      D3D11_BIND_INDEX_BUFFER, true, (flags & (ALLEGRO_PRIM_BUFFER_DYNAMIC | ALLEGRO_PRIM_BUFFER_STREAM)) != 0);
    if (!b)
       return false;
    buf->common.handle = (uintptr_t)b;
@@ -1052,7 +1148,12 @@ static int draw_buffers(ALLEGRO_BITMAP *target, ALLEGRO_BITMAP *texture, ALLEGRO
    apply_pending(vbo);
    if (ibo)
       apply_pending(ibo);
-   d->ctx->IASetVertexBuffers(0, 1, &vbo->buf, &stride, &zero);
+   /* never written nor made: the (zeroed) CPU copy */
+   if ((!vbo->active && !make_default(vbo)) || (ibo && !ibo->active && !make_default(ibo)))
+      return 0;
+   if (vbo->mapped || (ibo && ibo->mapped))
+      return 0;
+   d->ctx->IASetVertexBuffers(0, 1, &vbo->active, &stride, &zero);
    if (d->cur_topology != (int)topology(type)) {
       d->ctx->IASetPrimitiveTopology(topology(type));
       d->cur_topology = (int)topology(type);
@@ -1085,7 +1186,7 @@ static int draw_buffers(ALLEGRO_BITMAP *target, ALLEGRO_BITMAP *texture, ALLEGRO
    }
    else {
       if (ibo) {
-         d->ctx->IASetIndexBuffer(ibo->buf, ib->index_size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+         d->ctx->IASetIndexBuffer(ibo->active, ib->index_size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
          d->ctx->DrawIndexed(n, start, 0);
       }
       else {

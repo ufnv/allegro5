@@ -1454,6 +1454,57 @@ static void test_d3d11(void)
    al_destroy_vertex_buffer(vb);
    al_destroy_index_buffer(ib);
 
+   /* dynamic buffers locked whole and write-only every frame (ICBM's
+    * explosion buffers): mapped with WRITE_DISCARD, no copies; a partial lock
+    * after them keeps the rest (copied on the GPU), indices too */
+   {
+      ALLEGRO_VERTEX_BUFFER *dvb = al_create_vertex_buffer(NULL, NULL, 6, ALLEGRO_PRIM_BUFFER_DYNAMIC);
+      ALLEGRO_INDEX_BUFFER *dib = al_create_index_buffer(4, NULL, 6, ALLEGRO_PRIM_BUFFER_DYNAMIC);
+      CHECK(dvb && dib, "dynamic vertex and index buffers");
+      if (dvb && dib) {
+         const ALLEGRO_COLOR cols[3] = { al_map_rgb(255, 0, 0), al_map_rgb(0, 255, 0), al_map_rgb(0, 0, 255) };
+         const float tri[6][2] = { {0, 100}, {60, 100}, {0, 160}, {100, 100}, {160, 100}, {100, 160} };
+         int good = 0;
+         unsigned char r, g, b, sr, sg, sb;
+         for (int f = 0; f < 3; f++) {
+            ALLEGRO_VERTEX *v = (ALLEGRO_VERTEX *)al_lock_vertex_buffer(dvb, 0, 6, ALLEGRO_LOCK_WRITEONLY);
+            int *ix = (int *)al_lock_index_buffer(dib, 0, 6, ALLEGRO_LOCK_WRITEONLY);
+            if (!v || !ix) break;
+            for (int k = 0; k < 6; k++) {
+               memset(&v[k], 0, sizeof v[k]);
+               v[k].x = tri[k][0]; v[k].y = tri[k][1]; v[k].color = cols[f];
+               ix[k] = k;
+            }
+            al_unlock_vertex_buffer(dvb);
+            al_unlock_index_buffer(dib);
+            al_clear_to_color(al_map_rgb(0, 0, 0));
+            al_draw_indexed_buffer(dvb, NULL, dib, 0, 6, ALLEGRO_PRIM_TRIANGLE_LIST);
+            al_unmap_rgb(al_get_pixel(bb, 10, 110), &r, &g, &b);
+            unsigned char er, eg, eb;
+            al_unmap_rgb(cols[f], &er, &eg, &eb);
+            if (abs(r - er) < 5 && abs(g - eg) < 5 && abs(b - eb) < 5) good++;
+            al_flip_display();
+         }
+         CHECK(good == 3, "dynamic buffers rewritten whole every frame: %d of 3 frames drew the new data", good);
+         ALLEGRO_VERTEX *v = (ALLEGRO_VERTEX *)al_lock_vertex_buffer(dvb, 3, 3, ALLEGRO_LOCK_WRITEONLY);
+         if (v) {
+            for (int k = 0; k < 3; k++) {
+               memset(&v[k], 0, sizeof v[k]);
+               v[k].x = tri[3 + k][0]; v[k].y = tri[3 + k][1]; v[k].color = al_map_rgb(255, 255, 255);
+            }
+            al_unlock_vertex_buffer(dvb);
+         }
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_draw_indexed_buffer(dvb, NULL, dib, 0, 6, ALLEGRO_PRIM_TRIANGLE_LIST);
+         al_unmap_rgb(al_get_pixel(bb, 10, 110), &r, &g, &b);
+         al_unmap_rgb(al_get_pixel(bb, 110, 110), &sr, &sg, &sb);
+         CHECK(v && b > 250 && r < 5 && sr > 250 && sg > 250 && sb > 250,
+            "a partial lock after them keeps the rest: first triangle (%d,%d,%d), rewritten one (%d,%d,%d)", r, g, b, sr, sg, sb);
+      }
+      al_destroy_vertex_buffer(dvb);
+      al_destroy_index_buffer(dib);
+   }
+
    struct TVC { float x, y; float u, v; ALLEGRO_COLOR c; };
    ALLEGRO_VERTEX_ELEMENT elc[] = {
       { ALLEGRO_PRIM_POSITION, ALLEGRO_PRIM_FLOAT_2, 0 },
