@@ -110,6 +110,8 @@ ALLEGRO_SHADER *_al_create_shader_d3d11(ALLEGRO_SHADER_PLATFORM platform)
    s->user_bmp = new std::vector<ALLEGRO_BITMAP *>();
    s->ps_src = new std::string();
    s->layouts = new std::vector<ICBM_D3D11_LAYOUT>();
+   s->vs_vars = new std::vector<ICBM_D3D11_VSVAR>();
+   s->vs_src = new std::string();
    s->drawn = -1;
    s->drawn_guess = false;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
@@ -165,6 +167,14 @@ static void release_compiled(ALLEGRO_SHADER_D3D11 *s)
          (*s->layouts)[i].layout->Release();
    }
    s->layouts->clear();
+   for (i = 0; i < s->vs_vars->size(); i++) {
+      if ((*s->vs_vars)[i].vs)
+         (*s->vs_vars)[i].vs->Release();
+      if ((*s->vs_vars)[i].code)
+         (*s->vs_vars)[i].code->Release();
+   }
+   s->vs_vars->clear();
+   s->vs_src->clear();
    s->drawn = -1;
    s->drawn_guess = false;
    memset(s->std_var, 0xFF, sizeof(s->std_var));
@@ -955,7 +965,7 @@ static bool alpha_wrapper(const std::string &src, std::string *out)
 }
 
 
-static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code)
+static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code, int stage)
 {
    ID3D11ShaderReflection *refl = NULL;
    D3D11_SHADER_DESC desc;
@@ -976,8 +986,8 @@ static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code)
          if (bd.BindPoint == 13)
             continue;
          refl->GetConstantBufferByName(bd.Name)->GetDesc(&cbd);
-         for (k = 0; k < s->cbufs[1]->size(); k++) {
-            ICBM_D3D11_CBUF &cb = (*s->cbufs[1])[k];
+         for (k = 0; k < s->cbufs[stage]->size(); k++) {
+            ICBM_D3D11_CBUF &cb = (*s->cbufs[stage])[k];
             if (cb.slot == bd.BindPoint && cb.data.size() == ((cbd.Size + 15) & ~15u))
                match = true;
          }
@@ -988,7 +998,7 @@ static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code)
          if (bd.Type == D3D_SIT_TEXTURE || bd.Type == D3D_SIT_SAMPLER) {
             for (k = 0; k < s->res->size(); k++) {
                ICBM_D3D11_RES &r = (*s->res)[k];
-               if (r.stage == 1 && r.type == bd.Type && r.slot == bd.BindPoint && r.name == bd.Name)
+               if (r.stage == stage && r.type == bd.Type && r.slot == bd.BindPoint && r.name == bd.Name)
                   match = true;
             }
             ok = match;
@@ -996,7 +1006,113 @@ static bool same_constants(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code)
       }
    }
    refl->Release();
-   return ok && found == (int)s->cbufs[1]->size();
+   return ok && found == (int)s->cbufs[stage]->size();
+}
+
+
+/* The type of an input taken as an integer: "int2" for float2 and so on
+ * ("int" or "uint" given), the original's component count kept. */
+static std::string int_type(const std::string &type, const char *base)
+{
+   std::string t = trim(type);
+   char last = t.empty() ? 0 : t[t.size() - 1];
+   if (last >= '1' && last <= '4')
+      return std::string(base) + last;
+   return base;
+}
+
+/* vs_main wrapped so that the inputs named in `ints` (normalized semantic ->
+ * "int" / "uint") come in as integers and go to the user's vs_main as the
+ * floats of their values, as D3D9's SHORT2/SHORT4/UBYTE4 did. Inputs as
+ * parameters with semantics or in a struct parameter. */
+static bool int_input_wrapper(const std::string &src, const std::vector<std::pair<std::string, std::string> > &ints,
+   std::string *out)
+{
+   size_t name_pos, i, k, j;
+   std::string ret, params, semantic, members, fill, args;
+   std::vector<ICBM_PS_PARAM> p;
+   int m = 0;
+   char num[32];
+
+   if (!find_entry(src, "vs_main", &name_pos, &ret, &params, &semantic))
+      return false;
+   p = split_params(params);
+   for (i = 0; i < p.size(); i++) {
+      std::vector<ICBM_PS_PARAM> sm;
+      bool direct = !p[i].semantic.empty();
+      if (direct)
+         sm.push_back(p[i]);
+      else {
+         sm = struct_members(src, p[i].type);
+         if (sm.empty())
+            return false;
+         snprintf(num, sizeof(num), "%d", (int)i);
+         fill += "   " + p[i].type + " icbm_p" + num + ";\n";
+      }
+      for (k = 0; k < sm.size(); k++) {
+         std::string type = sm[k].type, sem = norm_semantic(sm[k].semantic), name;
+         if (sm[k].semantic.empty())
+            return false;
+         for (j = 0; j < ints.size(); j++) {
+            if (ints[j].first == sem)
+               type = int_type(sm[k].type, ints[j].second.c_str());
+         }
+         snprintf(num, sizeof(num), "icbm_m%d", m++);
+         name = num;
+         members += "   " + type + " " + name + " : " + sm[k].semantic + ";\n";
+         if (direct)
+            args += std::string(args.empty() ? "" : ", ") + "(" + sm[k].type + ")icbm_in." + name;
+         else {
+            snprintf(num, sizeof(num), "%d", (int)i);
+            fill += "   icbm_p" + std::string(num) + "." + sm[k].name + " = (" + sm[k].type + ")icbm_in." + name + ";\n";
+         }
+      }
+      if (!direct) {
+         snprintf(num, sizeof(num), "%d", (int)i);
+         args += std::string(args.empty() ? "" : ", ") + "icbm_p" + num;
+      }
+   }
+   *out = "#define vs_main icbm_user_vs_main\n" + src + "\n#undef vs_main\nstruct icbm_vs_in\n{\n" + members + "};\n" +
+      ret + " vs_main(icbm_vs_in icbm_in) " + trim(semantic) + "\n{\n" + fill + "   return icbm_user_vs_main(" + args + ");\n}\n";
+   return true;
+}
+
+/* The vertex stage for these integer inputs (made once per kind), NULL: the
+ * plain one (the variant could not be made). *code: its bytecode for the
+ * input layout. */
+static ID3D11VertexShader *int_variant(ALLEGRO_SHADER_D3D11 *s, const std::vector<std::pair<std::string, std::string> > &ints,
+   ID3DBlob **code)
+{
+   ALLEGRO_DISPLAY_D3D11 *d = s->display;
+   std::string key, src;
+   ICBM_D3D11_VSVAR v;
+   size_t i;
+
+   for (i = 0; i < ints.size(); i++)
+      key += ints[i].first + "=" + ints[i].second + ";";
+   for (i = 0; i < s->vs_vars->size(); i++) {
+      if ((*s->vs_vars)[i].key == key) {
+         *code = (*s->vs_vars)[i].code;
+         return (*s->vs_vars)[i].vs;
+      }
+   }
+   v.key = key;
+   v.vs = NULL;
+   v.code = NULL;
+   if (int_input_wrapper(*s->vs_src, ints, &src)) {
+      v.code = compile(s, src, "vs_main", vs_target(d));
+      if (v.code && (!same_constants(s, v.code, 0) ||
+            FAILED(d->dev->CreateVertexShader(v.code->GetBufferPointer(), v.code->GetBufferSize(), NULL, &v.vs)))) {
+         v.code->Release();
+         v.code = NULL;
+         v.vs = NULL;
+      }
+   }
+   if (!v.vs)
+      ALLEGRO_WARN("integer vertex inputs (%s): vs_main could not be wrapped; they read as raw bits\n", key.c_str());
+   s->vs_vars->push_back(v);
+   *code = v.code;
+   return v.vs;
 }
 
 
@@ -1016,7 +1132,7 @@ static ID3D11PixelShader *alpha_variant(ALLEGRO_SHADER_D3D11 *s)
    code = compile(s, src, "ps_main", ps_target(d));
    if (!code)
       return NULL;
-   if (same_constants(s, code) &&
+   if (same_constants(s, code, 1) &&
          SUCCEEDED(d->dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &s->ps_alpha))) {
       s->ps_alpha_state = 1;
    }
@@ -1104,6 +1220,7 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
    }
    s->vs_code = vcode;
    *s->ps_src = ps_full;
+   *s->vs_src = vs_full;
 
    find_samplers(s, vs_full + "\n" + ps_full);
    if (!reflect(s, vcode, 0) || !reflect(s, pcode, 1)) {
@@ -1240,6 +1357,8 @@ static void d3d11_destroy_shader(ALLEGRO_SHADER *shader)
    delete s->user_bmp;
    delete s->ps_src;
    delete s->layouts;
+   delete s->vs_vars;
+   delete s->vs_src;
    al_free(s);
 }
 
@@ -1547,10 +1666,8 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
       set_std_var(s, ICBM_D3D11_SV_ALPHA_VAL, &av, 4);
    }
 
-   if (d->cur_vs != s->vs) {
-      d->ctx->VSSetShader(s->vs, NULL, 0);
-      d->cur_vs = s->vs;
-   }
+   /* the vertex stage: set with the input layout (_al_d3d11_shader_layout),
+    * which may need a variant for integer inputs */
    {
       ID3D11PixelShader *ps = s->ps;
       ALLEGRO_DISPLAY *disp2 = (ALLEGRO_DISPLAY *)d;
@@ -1663,19 +1780,30 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
    const ALLEGRO_VERTEX_DECL *decl, bool *uses_zero_stream)
 {
    D3D11_INPUT_ELEMENT_DESC el[ALLEGRO_PRIM_ATTR_NUM + 16];
-   int n = 0;
+   int storage[ALLEGRO_PRIM_ATTR_NUM + 16];
+   int n = 0, n_decl, k;
    size_t i;
    ID3D11ShaderReflection *refl = NULL;
    D3D11_SHADER_DESC sd;
    ICBM_D3D11_LAYOUT entry;
    bool zero = false;
+   bool reads[ALLEGRO_PRIM_ATTR_NUM + 16];
+   std::vector<std::pair<std::string, std::string> > ints;
+   ID3DBlob *code = s->vs_code;
 
    for (i = 0; i < s->layouts->size(); i++) {
       if ((*s->layouts)[i].decl == decl && (*s->layouts)[i].serial == (decl ? (uintptr_t)decl->d3d_decl : 0)) {
-         *uses_zero_stream = (*s->layouts)[i].uses_zero_stream;
-         return (*s->layouts)[i].layout;
+         ICBM_D3D11_LAYOUT &l = (*s->layouts)[i];
+         *uses_zero_stream = l.uses_zero_stream;
+         if (l.layout && d->cur_vs != l.vs) {
+            d->ctx->VSSetShader(l.vs, NULL, 0);
+            d->cur_vs = l.vs;
+         }
+         return l.layout;
       }
    }
+   memset(storage, 0xFF, sizeof(storage));
+   memset(reads, 0, sizeof(reads));
 
    memset(el, 0, sizeof(el));
    if (!decl) {
@@ -1695,6 +1823,7 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
       e = &decl->elements[ALLEGRO_PRIM_POSITION];
       if (e->attribute) {
          el[n].SemanticName = "POSITION"; el[n].Format = element_format(e->storage, &ok);
+         storage[n] = e->storage;
          el[n].AlignedByteOffset = e->offset; n++;
       }
       e = &decl->elements[ALLEGRO_PRIM_TEX_COORD];
@@ -1702,6 +1831,7 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
          e = &decl->elements[ALLEGRO_PRIM_TEX_COORD_PIXEL];
       if (e->attribute) {
          el[n].SemanticName = "TEXCOORD"; el[n].SemanticIndex = 0; el[n].Format = element_format(e->storage, &ok);
+         storage[n] = e->storage;
          el[n].AlignedByteOffset = e->offset; n++;
       }
       e = &decl->elements[ALLEGRO_PRIM_COLOR_ATTR];
@@ -1713,10 +1843,13 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
          e = &decl->elements[ALLEGRO_PRIM_USER_ATTR + u];
          if (e->attribute) {
             el[n].SemanticName = "TEXCOORD"; el[n].SemanticIndex = 2 + u; el[n].Format = element_format(e->storage, &ok);
+            storage[n] = e->storage;
             el[n].AlignedByteOffset = e->offset; n++;
          }
       }
    }
+
+   n_decl = n;
 
    /* zeros for the shader's inputs the decl does not give */
    if (SUCCEEDED(reflect_fn(s->vs_code->GetBufferPointer(), s->vs_code->GetBufferSize(),
@@ -1726,13 +1859,14 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
       for (p = 0; p < sd.InputParameters; p++) {
          D3D11_SIGNATURE_PARAMETER_DESC pd;
          bool have = false;
-         int k;
          refl->GetInputParameterDesc(p, &pd);
          if (pd.SystemValueType != D3D_NAME_UNDEFINED)
             continue;
          for (k = 0; k < n; k++) {
-            if (_stricmp(el[k].SemanticName, pd.SemanticName) == 0 && el[k].SemanticIndex == pd.SemanticIndex)
+            if (_stricmp(el[k].SemanticName, pd.SemanticName) == 0 && el[k].SemanticIndex == pd.SemanticIndex) {
                have = true;
+               reads[k] = true;
+            }
          }
          if (!have && n < (int)(sizeof(el) / sizeof(el[0]))) {
             /* a name that stays valid: the reflection's string dies with refl */
@@ -1757,16 +1891,45 @@ ID3D11InputLayout *_al_d3d11_shader_layout(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHA
       refl->Release();
    }
 
+   /* integer elements the shader reads: its variant taking them as integers */
+   for (k = 0; k < n_decl; k++) {
+      const char *base = NULL;
+      char sem[48];
+      if (!reads[k])
+         continue;
+      if (storage[k] == ALLEGRO_PRIM_SHORT_2 || storage[k] == ALLEGRO_PRIM_SHORT_4)
+         base = "int";
+      if (storage[k] == ALLEGRO_PRIM_UBYTE_4)
+         base = "uint";
+      if (!base)
+         continue;
+      snprintf(sem, sizeof(sem), "%s%u", el[k].SemanticName, el[k].SemanticIndex);
+      ints.push_back(std::make_pair(norm_semantic(sem), std::string(base)));
+   }
+
    entry.decl = decl;
    entry.serial = decl ? (uintptr_t)decl->d3d_decl : 0;
    entry.layout = NULL;
    entry.uses_zero_stream = zero;
-   if (FAILED(d->dev->CreateInputLayout(el, n, s->vs_code->GetBufferPointer(), s->vs_code->GetBufferSize(), &entry.layout))) {
+   entry.vs = s->vs;
+   if (!ints.empty()) {
+      ID3DBlob *vcode = NULL;
+      ID3D11VertexShader *vs = int_variant(s, ints, &vcode);
+      if (vs && vcode) {
+         entry.vs = vs;
+         code = vcode;
+      }
+   }
+   if (FAILED(d->dev->CreateInputLayout(el, n, code->GetBufferPointer(), code->GetBufferSize(), &entry.layout))) {
       ALLEGRO_ERROR("CreateInputLayout failed for a vertex declaration (%d elements)\n", n);
       entry.layout = NULL;
    }
    s->layouts->push_back(entry);
    *uses_zero_stream = zero;
+   if (entry.layout && d->cur_vs != entry.vs) {
+      d->ctx->VSSetShader(entry.vs, NULL, 0);
+      d->cur_vs = entry.vs;
+   }
    return entry.layout;
 }
 
