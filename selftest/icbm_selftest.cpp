@@ -1546,6 +1546,38 @@ static void test_d3d11(void)
          al_draw_prim(iv, decli, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
          al_use_shader(NULL);
          RGB_CHECK(bb, 30, 120, 255, 128, 64, "UBYTE_4 and SHORT_2 read as the floats of their values");
+
+         /* a bool set with al_set_shader_bool, in a compound test and turned
+          * into a float (ICBM: al_use_tex in ee_material), and a global's
+          * initial value used when the program never sets it */
+         static const char *bps =
+            "bool b_flag;\n"
+            "float init_a = 0.75;\n"
+            "float4 ps_main(float4 c : COLOR0) : COLOR0\n"
+            "{\n"
+            "   float r = 0.0;\n"
+            "   [branch] if (b_flag && c.x > 0.9 && c.y < 0.6) r = 1.0;\n"
+            "   return float4(r, (float)b_flag * 0.5, init_a, 1.0);\n"
+            "}\n";
+         ALLEGRO_SHADER *bsh = al_create_shader(ALLEGRO_SHADER_HLSL);
+         bool bbuilt = bsh && al_attach_shader_source(bsh, ALLEGRO_VERTEX_SHADER, ivs) &&
+            al_attach_shader_source(bsh, ALLEGRO_PIXEL_SHADER, bps) && al_build_shader(bsh);
+         CHECK(bbuilt, "bool and initial-value test shader builds");
+         if (bbuilt) {
+            al_clear_to_color(al_map_rgb(0, 0, 0));
+            al_use_shader(bsh);
+            al_set_shader_bool("b_flag", true);
+            al_draw_prim(iv, decli, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+            al_use_shader(NULL);
+            RGB_CHECK(bb, 30, 120, 255, 128, 191, "bool true in a compound test and as a float, initial value 0.75");
+            al_clear_to_color(al_map_rgb(0, 0, 0));
+            al_use_shader(bsh);
+            al_set_shader_bool("b_flag", false);
+            al_draw_prim(iv, decli, NULL, 0, 4, ALLEGRO_PRIM_TRIANGLE_FAN);
+            al_use_shader(NULL);
+            RGB_CHECK(bb, 30, 120, 0, 0, 191, "bool false in a compound test and as a float");
+         }
+         if (bsh) al_destroy_shader(bsh);
       }
       if (ish) al_destroy_shader(ish);
       if (decli) al_destroy_vertex_decl(decli);
