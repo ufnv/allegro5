@@ -13,7 +13,7 @@ NIGHT = "#ifndef DAY_NIGHT\n#define DAY_NIGHT 1\n#endif\n"
 UNDERLAY = "#ifndef MAP_UNDERLAY\n#define MAP_UNDERLAY 1\n#endif\n"
 PAIRS = [
     ("relief_overlay_f", "relief_overlay_v", ""), ("map_normal_lights", "ext_vertex_min", ""),
-    ("occupation_area_f", "occupation_area_v", ""), ("ee_material", "ext_vertex_ee_material", ""),
+    ("occupation_area_f", "occupation_area_v", ""), ("ee_material", "ext_vertex_ee_material", ""), ("ee_plain", "ext_vertex_ee_material", ""),
     ("exhaust_f", "exhaust_v", ""), ("shadow_f_s", "shadow_v", ""), ("shadow_obj_f_s", "shadow_obj_v", ""),
     ("shadow_f_m", "shadow_v", ""), ("shadow_mask_obj_f_s", "shadow_obj_v", ""),
     ("simple_rd", "ext_vertex_rd", ""), ("flat_range_f", "flat_range_v", ""),
