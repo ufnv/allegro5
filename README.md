@@ -199,10 +199,19 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
   on D3D9, through a vertex-stage variant per kind (ICBM's city models and
   units' bone index). `ICBM_D3D11_DUMP=<variable>` in the
   environment writes a shader's variables and bindings to `d3d11_dump.txt`. Sampler states and the alpha test work as on D3D9. The
-  game itself still calls the D3D9 device in a few places (device-lost
-  watcher, the shadow depth surfaces, the glyph texture size, the adapter
-  lookup) that need a Direct3D 11 branch. HDR works there as with topic 11, so
-  `UseHDR` would carry over. The game's alpha-test references (0.5, 0.25,
+  game's own D3D9 device calls (shadow depth surfaces, the scorch masks'
+  depth unbind, the adapter lookup, the GPU timers) skip themselves on a
+  Direct3D 11 display. HDR works there as with topic 11, so `UseHDR` carries
+  over. A **removed device** (the GPU reset after a hang, its driver updated
+  or crashed, the adapter gone; Direct3D 11 has no lost device otherwise: a
+  locked console keeps drawing) is reported by `ALLEGRO_EVENT_DISPLAY_LOST`
+  and `al_is_d3d_device_lost()`, and the display is kept usable (zeros read
+  back, shaders built without GPU objects, nothing drawn) until the program
+  destroys it; ICBM's lost-device watcher (`win/EVENTS.CPP`) then makes the
+  display again a second later. Tested on SMALL-TESTER by restarting the
+  GPU's driver (`pnputil /restart-device`) in the self-test
+  (`ICBM_SELFTEST_D3D11_REMOVAL=<seconds>`) and in SAVE931: the same frame
+  drawn 4 s later. The game's alpha-test references (0.5, 0.25,
   1.0 for `ALLEGRO_ALPHA_TEST_VALUE`, an int 0..255) truncate to 0 and 1, on
   D3D9 too; the driver compares as D3D9 did.
 - Direct3D 9Ex is the default (topic 21). `Renderer direct3d9` in ICBM.CFG
@@ -360,6 +369,12 @@ writes the list), each with a draw under the alpha test for its variant.
 part, `ICBM_SELFTEST_D3D11_ONLY=1` both Direct3D 11 parts; with
 `[d3d11] debug = true` in an allegro5.cfg next to the exe it runs under the
 debug layer (no message as of topic 22).
+`set ICBM_SELFTEST_D3D11_REMOVAL=<seconds>` draws on a Direct3D 11 display
+until its device is removed from outside within that time (run elevated
+meanwhile: `pnputil /restart-device "<the GPU's instance ID>"`, from
+`Get-PnpDevice -Class Display`; every program's device on that GPU goes),
+then checks the lost event, locks, a shader build, the display destroyed and
+a new one that draws.
 
 `set ICBM_SELFTEST_BENCH=<seconds>` instead draws one scene (20000 held
 sprites from an atlas, 2000 lines, 200 filled circles, 50 lines of text,

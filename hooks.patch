@@ -907,7 +907,7 @@ index 25c4316b59ddb3a71fa10522ab9a4655cd6e327b..065c37d4e89ff0aaad953f5fcb008793
  #endif
  
 diff --git a/include/allegro5/platform/aintwin.h b/include/allegro5/platform/aintwin.h
-index 479d6a6d29ba322aac5e8def33ed00799e160666..398483edbb39676ab1a1745b50fe3b8bc9920b19 100644
+index 479d6a6d29ba322aac5e8def33ed00799e160666..6f7f62a8b8446f0f9a38d874cf8e63fef4512305 100644
 --- a/include/allegro5/platform/aintwin.h
 +++ b/include/allegro5/platform/aintwin.h
 @@ -149,6 +149,7 @@ AL_FUNC(void, _al_win_wnd_schedule_proc, (HWND wnd, void (*proc)(void*), void *p
@@ -918,12 +918,13 @@ index 479d6a6d29ba322aac5e8def33ed00799e160666..398483edbb39676ab1a1745b50fe3b8b
  
  extern bool _al_win_disable_screensaver;
  
-@@ -222,6 +223,9 @@ bool _al_win_hide_mouse_cursor(ALLEGRO_DISPLAY *display);
+@@ -222,6 +223,10 @@ bool _al_win_hide_mouse_cursor(ALLEGRO_DISPLAY *display);
  
  #if defined ALLEGRO_CFG_D3D
     ALLEGRO_DISPLAY_INTERFACE* _al_display_d3d_driver(void);
 +   ALLEGRO_DISPLAY_INTERFACE* _al_display_d3d11_driver(void); /* ICBM: src/win/d3d11_disp_icbm.cpp */
 +   bool _al_icbm_d3d11_wanted(void); /* ICBM */
++   bool _al_d3d11_device_removed(ALLEGRO_DISPLAY *display); /* ICBM */
 +   void al_set_new_display_d3d11(bool on); /* ICBM: allegro_direct3d.h */
     int _al_d3d_get_num_display_modes(int format, int refresh_rate, int flags);
     ALLEGRO_DISPLAY_MODE* _al_d3d_get_display_mode(int index, int format,
@@ -1314,7 +1315,7 @@ index 6645d9f4486870d2b9565b8c70cf943a4e985d00..74ae18295e01370bedefd0014fbd7972
     }
  }
 diff --git a/src/win/d3d_disp.cpp b/src/win/d3d_disp.cpp
-index 78a45cb2ecd9a91f87980b21f07f3e5ae1cdc244..f042c4dba9704cbc57e506def92fc0eac82942da 100644
+index 78a45cb2ecd9a91f87980b21f07f3e5ae1cdc244..09099fc682c6839b3a7a7fff5b2dae69031cd85e 100644
 --- a/src/win/d3d_disp.cpp
 +++ b/src/win/d3d_disp.cpp
 @@ -66,6 +66,9 @@ static const char* _al_d3d_module_name = "d3d9.dll";
@@ -1523,7 +1524,7 @@ index 78a45cb2ecd9a91f87980b21f07f3e5ae1cdc244..f042c4dba9704cbc57e506def92fc0ea
   */
  bool al_is_d3d_device_lost(ALLEGRO_DISPLAY *display)
  {
-+   if (!display || display->vt != vt) return false; /* ICBM: a Direct3D 11 display */
++   if (!display || display->vt != vt) return display && _al_d3d11_device_removed(display); /* ICBM: a Direct3D 11 display: its device removed */
     return ((ALLEGRO_DISPLAY_D3D *)display)->device_lost;
  }
  

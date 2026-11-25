@@ -2084,6 +2084,146 @@ static void bench_api(int api_flag, bool d3d11, const char *api, const char *ttf
    al_destroy_display(d);
 }
 
+/* A removed Direct3D 11 device (ICBM_SELFTEST_D3D11_REMOVAL=<seconds>): draws
+ * and flips until the device is removed from outside within that time (the
+ * GPU driver restarted: pnputil /restart-device, or dxcap -forcetdr), then
+ * checks what the program sees and does: the lost event, reads, writes and
+ * draws that do not fail or crash, the display destroyed and a new one made
+ * that draws. */
+static void test_d3d11_removal(double wait)
+{
+   printf("\n===== Direct3D 11 device removal (waiting up to %.0f s) =====\n", wait);
+   al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED);
+   al_set_new_display_d3d11(true);
+   ALLEGRO_DISPLAY *d = al_create_display(320, 200);
+   al_set_new_display_d3d11(false);
+   CHECK(d && al_get_display_d3d11(d), "Direct3D 11 display");
+   if (!d || !al_get_display_d3d11(d))
+      return;
+   ALLEGRO_EVENT_QUEUE *q = al_create_event_queue();
+   al_register_event_source(q, al_get_display_event_source(d));
+   al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+   ALLEGRO_BITMAP *vb = al_create_bitmap(64, 64);
+   ALLEGRO_VERTEX_BUFFER *buf = al_create_vertex_buffer(NULL, NULL, 3000, ALLEGRO_PRIM_BUFFER_DYNAMIC);
+   CHECK(vb && buf, "video bitmap and dynamic vertex buffer");
+
+   double start = al_get_time(), removed_at = 0;
+   int frames = 0;
+   bool lost_event = false;
+   printf("       drawing; restart the GPU driver now\n");
+   while (al_get_time() - start < wait) {
+      al_set_target_bitmap(vb);
+      al_clear_to_color(al_map_rgb(frames & 255, 40, 80));
+      al_set_target_backbuffer(d);
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_draw_bitmap(vb, 10, 10, 0);
+      if (buf) {
+         ALLEGRO_VERTEX *v = (ALLEGRO_VERTEX *)al_lock_vertex_buffer(buf, 0, 3000, ALLEGRO_LOCK_WRITEONLY);
+         if (v) {
+            for (int i = 0; i < 3000; i++) {
+               v[i].x = 100 + (i % 3) * 20; v[i].y = 100 + (i % 3 == 2) * 20; v[i].z = 0;
+               v[i].u = v[i].v = 0; v[i].color = al_map_rgb(255, 255, 255);
+            }
+            al_unlock_vertex_buffer(buf);
+         }
+         al_draw_vertex_buffer(buf, NULL, 0, 3, ALLEGRO_PRIM_TRIANGLE_LIST);
+      }
+      al_flip_display();
+      frames++;
+      ALLEGRO_EVENT ev;
+      while (al_get_next_event(q, &ev))
+         if (ev.type == ALLEGRO_EVENT_DISPLAY_LOST)
+            lost_event = true;
+      if (al_is_d3d_device_lost(d)) {
+         removed_at = al_get_time();
+         break;
+      }
+   }
+   CHECK(removed_at > 0, "device removed after %.1f s (%d frames)", removed_at > 0 ? removed_at - start : 0.0, frames);
+   if (removed_at > 0) {
+      /* go on as a program would until it acts: none of this may crash */
+      for (int k = 0; k < 30; k++) {
+         al_set_target_backbuffer(d);
+         al_clear_to_color(al_map_rgb(0, 0, 0));
+         al_draw_bitmap(vb, 10, 10, 0);
+         al_flip_display();
+         ALLEGRO_EVENT ev;
+         while (al_get_next_event(q, &ev))
+            if (ev.type == ALLEGRO_EVENT_DISPLAY_LOST)
+               lost_event = true;
+      }
+      CHECK(lost_event, "ALLEGRO_EVENT_DISPLAY_LOST sent");
+      CHECK(al_is_d3d_device_lost(d), "al_is_d3d_device_lost stays true");
+      ALLEGRO_LOCKED_REGION *lr = al_lock_bitmap(vb, ALLEGRO_PIXEL_FORMAT_ANY, ALLEGRO_LOCK_READONLY);
+      CHECK(lr != NULL, "reading lock of a video bitmap does not fail");
+      if (lr) al_unlock_bitmap(vb);
+      lr = al_lock_bitmap(vb, ALLEGRO_PIXEL_FORMAT_ANY, ALLEGRO_LOCK_WRITEONLY);
+      CHECK(lr != NULL, "write-only lock of a video bitmap does not fail");
+      if (lr) al_unlock_bitmap(vb);
+      void *p = buf ? al_lock_vertex_buffer(buf, 0, 3000, ALLEGRO_LOCK_WRITEONLY) : NULL;
+      CHECK(p != NULL, "whole write-only lock of the dynamic vertex buffer does not fail");
+      if (p) al_unlock_vertex_buffer(buf);
+      ALLEGRO_BITMAP *nb = al_create_bitmap(32, 32);
+      printf("       a new video bitmap: %s\n", nb ? "made" : "NULL");
+      if (nb) al_destroy_bitmap(nb);
+      /* ICBM stops on a failed shader build: on a removed device it builds
+       * without GPU objects and draws nothing */
+      ALLEGRO_SHADER *sh = al_create_shader(ALLEGRO_SHADER_HLSL);
+      bool built = sh &&
+         al_attach_shader_source(sh, ALLEGRO_VERTEX_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_VERTEX_SHADER)) &&
+         al_attach_shader_source(sh, ALLEGRO_PIXEL_SHADER, al_get_default_shader_source(ALLEGRO_SHADER_HLSL, ALLEGRO_PIXEL_SHADER)) &&
+         al_build_shader(sh);
+      CHECK(built, "a shader builds on the removed device%s", built ? "" : sh ? al_get_shader_log(sh) : "");
+      if (built) {
+         al_set_target_backbuffer(d);
+         CHECK(al_use_shader(sh), "and can be used");
+         al_draw_bitmap(vb, 10, 10, 0);
+         al_set_shader_float("al_dummy", 1.0f);
+         al_flip_display();
+         al_use_shader(NULL);
+      }
+      if (sh) al_destroy_shader(sh);
+   }
+   if (buf) al_destroy_vertex_buffer(buf);
+   if (vb) al_destroy_bitmap(vb);
+   al_destroy_event_queue(q);
+   al_destroy_display(d);
+   CHECK(true, "the display destroyed");
+
+   /* a new display, as the program makes it: the GPU may still be restarting */
+   ALLEGRO_DISPLAY *d2 = NULL;
+   double t0 = al_get_time();
+   while (al_get_time() - t0 < 20) {
+      al_set_new_display_flags(ALLEGRO_DIRECT3D | ALLEGRO_WINDOWED);
+      al_set_new_display_d3d11(true);
+      d2 = al_create_display(320, 200);
+      al_set_new_display_d3d11(false);
+      if (d2 && al_get_display_d3d11(d2) && !al_is_d3d_device_lost(d2))
+         break;
+      if (d2) al_destroy_display(d2);
+      d2 = NULL;
+      al_rest(1.0);
+   }
+   CHECK(d2 != NULL, "a new Direct3D 11 display after %.1f s", al_get_time() - t0);
+   if (d2) {
+      al_set_target_backbuffer(d2);
+      al_set_new_bitmap_flags(ALLEGRO_VIDEO_BITMAP);
+      ALLEGRO_BITMAP *b = al_create_bitmap(32, 32);
+      al_set_target_bitmap(b);
+      al_clear_to_color(al_map_rgb(30, 160, 220));
+      al_set_target_backbuffer(d2);
+      al_clear_to_color(al_map_rgb(0, 0, 0));
+      al_draw_bitmap(b, 0, 0, 0);
+      unsigned char r, g, bl;
+      al_unmap_rgb(al_get_pixel(al_get_backbuffer(d2), 16, 16), &r, &g, &bl);
+      CHECK(r == 30 && g == 160 && bl == 220, "it draws: (%d,%d,%d) expected (30,160,220)", r, g, bl);
+      al_flip_display();
+      al_destroy_bitmap(b);
+      al_destroy_display(d2);
+   }
+}
+
+
 static void run_display_tests(int api_flag, const char *api, const char *ttf, bool d3d9ex = false, bool d3d11 = false)
 {
    bool is_opengl = api_flag == ALLEGRO_OPENGL;
@@ -2145,6 +2285,12 @@ int main(int argc, char **argv)
    }
    if (getenv("ICBM_SELFTEST_SHADERS")) {
       test_shader_list(getenv("ICBM_SELFTEST_SHADERS"));
+      printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+      return failures ? 1 : 0;
+   }
+   if (getenv("ICBM_SELFTEST_D3D11_REMOVAL")) {
+      double wait = atof(getenv("ICBM_SELFTEST_D3D11_REMOVAL"));
+      test_d3d11_removal(wait > 0 ? wait : 60);
       printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
       return failures ? 1 : 0;
    }
