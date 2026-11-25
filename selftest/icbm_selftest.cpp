@@ -99,6 +99,43 @@ static void test_png(const char *dir, const char *name)
 }
 
 
+/* Image loaders (upstream fixes taken into icbm-hdr): a CMYK JPEG loads with
+ * its colour, an RLE TGA and a PCX cut off in their pixel data give NULL
+ * (files from make_loader_files.py; skipped when missing). */
+static void test_loaders(const char *dir)
+{
+   char path[1024];
+   printf("[image loaders]\n");
+   al_set_new_bitmap_flags(ALLEGRO_MEMORY_BITMAP);
+
+   snprintf(path, sizeof path, "%s/cmyk.jpg", dir);
+   if (!al_filename_exists(path))
+      printf("  --   %s missing, run make_loader_files.py\n", path);
+   else {
+      ALLEGRO_BITMAP *b = al_load_bitmap(path);
+      CHECK(b != NULL, "CMYK JPEG loads");
+      if (b) {
+         unsigned char r, g, bl;
+         al_unmap_rgb(al_get_pixel(b, 16, 16), &r, &g, &bl);
+         CHECK(al_get_bitmap_width(b) == 32 && abs(r - 200) < 12 && abs(g - 60) < 12 && abs(bl - 30) < 12,
+            "CMYK JPEG colour: (%d,%d,%d) expected (200,60,30)", r, g, bl);
+         al_destroy_bitmap(b);
+      }
+   }
+   static const char *cut[] = { "cut.tga", "cut.pcx" };
+   for (int i = 0; i < 2; i++) {
+      snprintf(path, sizeof path, "%s/%s", dir, cut[i]);
+      if (!al_filename_exists(path)) {
+         printf("  --   %s missing, run make_loader_files.py\n", path);
+         continue;
+      }
+      ALLEGRO_BITMAP *b = al_load_bitmap(path);
+      CHECK(b == NULL, "%s cut off in its pixel data: NULL", cut[i]);
+      if (b) al_destroy_bitmap(b);
+   }
+}
+
+
 /* ---------------------------------------------------------------- blend */
 
 static void test_blend(int bitmap_flags, const char *what)
@@ -2130,6 +2167,7 @@ int main(int argc, char **argv)
 
    test_png(argv[1], "plain.png");
    test_png(argv[1], "interlaced.png");
+   test_loaders(argv[1]);
    test_blend(ALLEGRO_MEMORY_BITMAP, "memory bitmap (software blender)");
    test_monitors();
 

@@ -103,6 +103,125 @@ index db8b9defc763f1446f18a2f110f48536e81878d7..b8c47ce44ecc263896acbf3041c3a3e4
     success |= al_register_bitmap_saver_f(".png", _al_save_png_f);
  #endif
  
+diff --git a/addons/image/jpg.c b/addons/image/jpg.c
+index 7eca9719dd4878ce638052b5256228cf3ebeab7d..e798dda82e70fbe43f3e5643928387d46546710c 100644
+--- a/addons/image/jpg.c
++++ b/addons/image/jpg.c
+@@ -190,14 +190,27 @@ static void load_jpg_entry_helper(ALLEGRO_FILE *fp,
+    jpeg_create_decompress(&cinfo);
+    jpeg_packfile_src(&cinfo, fp, data->buffer);
+    jpeg_read_header(&cinfo, true);
++
++   switch (cinfo.jpeg_color_space) {
++      case JCS_CMYK:
++      case JCS_YCCK:
++         /* CMYK and YCCK to RGB conversion isn't supported. This also converts YCCK to CMYK. */
++         cinfo.out_color_space = JCS_CMYK;
++         break;
++      default:
++         /* libjpeg can convert most other color spaces to RGB. */
++         cinfo.out_color_space = JCS_RGB;
++         break;
++   }
++
+    jpeg_start_decompress(&cinfo);
+ 
+    w = cinfo.output_width;
+    h = cinfo.output_height;
+    s = cinfo.output_components;
+ 
+-   /* Only one and three components make sense in a JPG file. */
+-   if (s != 1 && s != 3) {
++   /* Only three or four components make sense at this point. */
++   if (s != 3 && s != 4) {
+       data->error = true;
+       ALLEGRO_ERROR("%d components makes no sense\n", s);
+       goto error;
+@@ -237,22 +250,30 @@ static void load_jpg_entry_helper(ALLEGRO_FILE *fp,
+          jpeg_read_scanlines(&cinfo, (void *)out, 1);
+       }
+    }
+-   else if (s == 1) {
+-      /* Greyscale. */
+-      unsigned char *in;
+-      unsigned char *out;
++   else if (s == 4) {
++      /* CMYK. */
+       int x, y;
++      data->row = al_malloc(w * 4);
++
++      if (data->row == NULL) {
++         data->error = true;
++         ALLEGRO_ERROR("failed to allocate row buffer\n");
++         goto error;
++      }
+ 
+-      data->row = al_malloc(w);
+       for (y = cinfo.output_scanline; y < h; y = cinfo.output_scanline) {
++         unsigned char *dest_row;
+          jpeg_read_scanlines(&cinfo, (void *)&data->row, 1);
+-         in = data->row;
+-         out = ((unsigned char *)lock->data) + y * lock->pitch;
++         dest_row = ((unsigned char *)lock->data) + y * lock->pitch;
+          for (x = 0; x < w; x++) {
+-            *out++ = *in;
+-            *out++ = *in;
+-            *out++ = *in;
+-            in++;
++            /* libjpeg outputs inverted CMYK where 255 = no ink. */
++            unsigned char c = data->row[x * 4 + 0];
++            unsigned char m = data->row[x * 4 + 1];
++            unsigned char y2 = data->row[x * 4 + 2];
++            unsigned char k = data->row[x * 4 + 3];
++            dest_row[x * 3 + 0] = (unsigned char)(c * k / 255);
++            dest_row[x * 3 + 1] = (unsigned char)(m * k / 255);
++            dest_row[x * 3 + 2] = (unsigned char)(y2 * k / 255);
+          }
+       }
+    }
+diff --git a/addons/image/pcx.c b/addons/image/pcx.c
+index 3328959efd94a54e276d71ae67424321e7fded0c..9ab7a1f6b5eb4c1b1366fd3a57ed9b5f59ca8ac7 100644
+--- a/addons/image/pcx.c
++++ b/addons/image/pcx.c
+@@ -97,8 +97,7 @@ ALLEGRO_BITMAP *_al_load_pcx_f(ALLEGRO_FILE *f, int flags)
+    }
+    if (!lr) {
+       ALLEGRO_ERROR("Failed to lock bitmap.\n");
+-      al_free(buf);
+-      return NULL;
++      goto error;
+    }
+ 
+    xx = 0;                      /* index into buf, only for bpp = 8 */
+@@ -109,9 +108,17 @@ ALLEGRO_BITMAP *_al_load_pcx_f(ALLEGRO_FILE *f, int flags)
+ 
+       while (x < bytes_per_line * bpp / 8) {
+          ch = al_fgetc(f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            goto error;
++         }
+          if ((ch & 0xC0) == 0xC0) { /* a run */
+             c = (ch & 0x3F);
+             ch = al_fgetc(f);
++            if (al_feof(f)) {
++               ALLEGRO_ERROR("Unexpected EOF.\n");
++               goto error;
++            }
+          }
+          else {
+             c = 1;                  /* single pixel */
+@@ -182,6 +189,10 @@ ALLEGRO_BITMAP *_al_load_pcx_f(ALLEGRO_FILE *f, int flags)
+    }
+ 
+    return b;
++error:
++   al_free(buf);
++   al_destroy_bitmap(b);
++   return NULL;
+ }
+ 
+ bool _al_save_pcx_f(ALLEGRO_FILE *f, ALLEGRO_BITMAP *bmp)
 diff --git a/addons/image/png.c b/addons/image/png.c
 index 34fb32ac36c1f18495bfa59f70003c6128c196de..ab464b6d50ab6689da41cc804ccdde2710e46c2d 100644
 --- a/addons/image/png.c
@@ -209,6 +328,192 @@ index 34fb32ac36c1f18495bfa59f70003c6128c196de..ab464b6d50ab6689da41cc804ccdde27
  ALLEGRO_BITMAP *_al_load_png(const char *filename, int flags)
  {
     ALLEGRO_FILE *fp;
+diff --git a/addons/image/tga.c b/addons/image/tga.c
+index 17b56f440ba8fef84f3e26e47b0ac39d7be5d15c..279b194a5af8961a8b905e32b999e6cf45f69365 100644
+--- a/addons/image/tga.c
++++ b/addons/image/tga.c
+@@ -53,15 +53,24 @@ static unsigned char *rle_tga_read8(unsigned char *b, int w, ALLEGRO_FILE *f)
+ 
+    do {
+       count = al_fgetc(f);
++      if (count == EOF) {
++         ALLEGRO_ERROR("Unexpected EOF.\n");
++         return NULL;
++      }
+       if (count & 0x80) {
+          /* run-length packet */
+          count = (count & 0x7F) + 1;
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          value = al_fgetc(f);
++         if (value == EOF) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+          while (count--)
+             *b++ = value;
+       }
+@@ -71,9 +80,14 @@ static unsigned char *rle_tga_read8(unsigned char *b, int w, ALLEGRO_FILE *f)
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          b = raw_tga_read8(b, count, f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+       }
+    } while (c < w);
+    return b;
+@@ -115,15 +129,24 @@ static unsigned int *rle_tga_read32(unsigned int *b, int w, ALLEGRO_FILE *f)
+ 
+    do {
+       count = al_fgetc(f);
++      if (count == EOF) {
++         ALLEGRO_ERROR("Unexpected EOF.\n");
++         return NULL;
++      }
+       if (count & 0x80) {
+          /* run-length packet */
+          count = (count & 0x7F) + 1;
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          color = single_tga_read32(f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+          while (count--)
+             *b++ = color;
+       }
+@@ -133,9 +156,14 @@ static unsigned int *rle_tga_read32(unsigned int *b, int w, ALLEGRO_FILE *f)
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          b = raw_tga_read32(b, count, f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+       }
+    } while (c < w);
+    return b;
+@@ -179,15 +207,24 @@ static unsigned char *rle_tga_read24(unsigned char *b, int w, ALLEGRO_FILE *f)
+ 
+    do {
+       count = al_fgetc(f);
++      if (count == EOF) {
++         ALLEGRO_ERROR("Unexpected EOF.\n");
++         return NULL;
++      }
+       if (count & 0x80) {
+          /* run-length packet */
+          count = (count & 0x7F) + 1;
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          single_tga_read24(f, color);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+          while (count--) {
+             b[0] = color[0];
+             b[1] = color[1];
+@@ -201,9 +238,14 @@ static unsigned char *rle_tga_read24(unsigned char *b, int w, ALLEGRO_FILE *f)
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          b = raw_tga_read24(b, count, f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+       }
+    } while (c < w);
+    return b;
+@@ -245,15 +287,24 @@ static unsigned short *rle_tga_read16(unsigned short *b, int w, ALLEGRO_FILE *f)
+ 
+    do {
+       count = al_fgetc(f);
++      if (count == EOF) {
++         ALLEGRO_ERROR("Unexpected EOF.\n");
++         return NULL;
++      }
+       if (count & 0x80) {
+          /* run-length packet */
+          count = (count & 0x7F) + 1;
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          color = single_tga_read16(f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+          while (count--)
+             *b++ = color;
+       }
+@@ -263,9 +314,14 @@ static unsigned short *rle_tga_read16(unsigned short *b, int w, ALLEGRO_FILE *f)
+          c += count;
+          if (c > w) {
+             /* Stepped past the end of the line, error */
++            ALLEGRO_ERROR("RLE packet crosses scanlines.\n");
+             return NULL;
+          }
+          b = raw_tga_read16(b, count, f);
++         if (al_feof(f)) {
++            ALLEGRO_ERROR("Unexpected EOF.\n");
++            return NULL;
++         }
+       }
+    } while (c < w);
+    return b;
+@@ -277,7 +333,7 @@ typedef unsigned char palette_entry[3];
+  *  specified. If successful the offset into the file will be left just after
+  *  the image data. If unsuccessful the offset into the file is unspecified,
+  *  i.e. you must either reset the offset to some known place or close the
+- *  packfile. The packfile is not closed by this function.
++ *  file. The file is not closed by this function.
+  */
+ ALLEGRO_BITMAP *_al_load_tga_f(ALLEGRO_FILE *f, int flags)
+ {
+@@ -593,9 +649,9 @@ ALLEGRO_BITMAP *_al_load_tga_f(ALLEGRO_FILE *f, int flags)
+ 
+ 
+ /* Like save_tga but writes into the ALLEGRO_FILE given instead of a new file.
+- *  The packfile is not closed after writing is completed. On success the
+- *  offset into the file is left after the TGA file just written. On failure
+- *  the offset is left at the end of whatever incomplete data was written.
++ *  The file is not closed after writing is completed. On success the offset
++ *  into the file is left after the TGA file just written. On failure the
++ *  offset is left at the end of whatever incomplete data was written.
+  */
+ bool _al_save_tga_f(ALLEGRO_FILE *f, ALLEGRO_BITMAP *bmp)
+ {
 diff --git a/addons/primitives/allegro5/allegro_primitives.h b/addons/primitives/allegro5/allegro_primitives.h
 index a67d01008c08342969c79d3b5ef568fa3e9897b1..50392adbe60f8699dbf2fd724ea5ca59e442e696 100644
 --- a/addons/primitives/allegro5/allegro_primitives.h
@@ -263,7 +568,7 @@ index 932759fc3a1250f923692f36ff584cb751f3a5ef..3b22aa0573e92e823cf9fb72c09bf1b8
  }
  
 diff --git a/addons/ttf/ttf.c b/addons/ttf/ttf.c
-index c2c894b9aa29aa07f6936b85b402de0d46d955e6..81a1811da52b50c5cf9d3d913b6e7a93838bcf72 100644
+index c2c894b9aa29aa07f6936b85b402de0d46d955e6..55bdf5967a73e5a4c10331c6da51ef7ea2e9a65c 100644
 --- a/addons/ttf/ttf.c
 +++ b/addons/ttf/ttf.c
 @@ -38,6 +38,9 @@ ALLEGRO_DEBUG_CHANNEL("font")
@@ -287,6 +592,15 @@ index c2c894b9aa29aa07f6936b85b402de0d46d955e6..81a1811da52b50c5cf9d3d913b6e7a93
  }
  
  
+@@ -464,7 +467,7 @@ static void cache_glyph(ALLEGRO_TTF_FONT_DATA *font_data, FT_Face face,
+     // FIXME: make this a config setting? FT_LOAD_FORCE_AUTOHINT
+ 
+     ft_load_flags = FT_LOAD_RENDER;
+-    if (face->num_fixed_sizes) {
++    if (!FT_IS_SCALABLE(face) && face->num_fixed_sizes) {
+        // This is a bitmap font with fixed sizes, let's load them in
+        // color if available.
+        ft_load_flags |= FT_LOAD_COLOR;
 @@ -498,18 +501,18 @@ static void cache_glyph(ALLEGRO_TTF_FONT_DATA *font_data, FT_Face face,
         glyph->region.x = -1;
         glyph->region.y = -1;
@@ -362,7 +676,34 @@ index c2c894b9aa29aa07f6936b85b402de0d46d955e6..81a1811da52b50c5cf9d3d913b6e7a93
  
     return result;
  }
-@@ -1116,8 +1109,8 @@ static bool ttf_get_glyph_dimensions(ALLEGRO_FONT const *f,
+@@ -979,13 +972,10 @@ ALLEGRO_FONT *al_load_ttf_font_stretch_f(ALLEGRO_FILE *file,
+     }
+     al_destroy_path(path);
+ 
+-    if (face->num_fixed_sizes) {
+-        // TODO: we always pick the first size
+-        FT_Select_Size(face, 0);
+-    } else if (h > 0) {
++    if (FT_IS_SCALABLE(face) && h > 0) {
+        FT_Set_Pixel_Sizes(face, w, h);
+     }
+-    else {
++    else if (FT_IS_SCALABLE(face)) {
+        /* Set the "real dimension" of the font to be the passed size,
+         * in pixels.
+         */
+@@ -999,6 +989,10 @@ ALLEGRO_FONT *al_load_ttf_font_stretch_f(ALLEGRO_FILE *file,
+        req.vertResolution = 0;
+        FT_Request_Size(face, &req);
+     }
++    else if (face->num_fixed_sizes) {
++       // Bitmap-only font: use its first available fixed strike.
++       FT_Select_Size(face, 0);
++    }
+ 
+     ALLEGRO_DEBUG("Font %s loaded with pixel size %d x %d.\n", filename,
+         w, h);
+@@ -1116,8 +1110,8 @@ static bool ttf_get_glyph_dimensions(ALLEGRO_FONT const *f,
     }
     cache_glyph(data, face, ft_index, glyph, false);
     *bbx = glyph->offset_x;

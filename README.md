@@ -92,6 +92,19 @@ then turn every 2 px border literal into `BORDER_SIZE` (`+ 2` → `+ BORDER_SIZE
 `icbm_draw_glyph()`. `apply_icbm.py` lists any leftover literals. For the other
 topics, re-add the marked `ICBM` lines at the equivalent place.
 
+## Upstream fixes taken in (Nov 25 2026)
+
+Four commits from upstream `master` after 5.2.11.3, cherry-picked onto `icbm-hdr` with `-x` (they are in
+`hooks.patch` as plain upstream edits, without `ICBM` marks; drop them when the base release has them):
+- `59c2bc7a0` CMYK and YCCK JPEGs load (`addons/image/jpg.c`): a picture saved as CMYK, as Photoshop does for print, failed to load
+- `e5a96a5c0`, `3d85b24a6` a PCX or RLE TGA file cut off in its pixel data gives NULL instead of reading past its end (`pcx.c`, `tga.c`)
+- `32acef4e7` a scalable TTF font with embedded bitmap strikes (some CJK fonts) draws scaled, not from its first bitmap strike (`ttf.c`)
+
+Upstream's test image `examples/data/alexlogo_cmyk.jpg` (2.7 MB) is left out of `overlay/`. The self-test checks the first three
+with files from `selftest/make_loader_files.py` (Pillow); the TTF one is not covered (no font with bitmap strikes at hand).
+Checked and not taken: `d2267972d` (bstrlib) and `0a2ae9600` (GL user attributes) are the same as fixes already here; the
+rest is other platforms, CMake, docs, the MP3 and audio stream code ICBM does not use, and new APIs it does not call.
+
 ## Errors fixed compared with the original hand-made patch
 
 - PNG alpha map was written once per Adam7 pass → buffer overrun on
@@ -253,12 +266,14 @@ python tools/set_icbm_allegro_paths.py ../ICBM      # only if the paths were cha
 
 ```bat
 python selftest\make_png.py selftest
+py -3 selftest\make_loader_files.py selftest
 selftest\build_selftest.cmd <allegro source dir> <allegro build dir>
 selftest\icbm_selftest.exe selftest <allegro>\examples\data\DejaVuSans.ttf
 ```
 
 Checks that need no display run once. These cover PNGs (plain and interlaced)
 loaded into an existing bitmap with the alpha map and an overrun canary,
+a CMYK JPEG's colour, cut-off TGA and PCX files refused,
 software MIN/MAX, and monitor 0 = primary. They also check that, for every adapter number,
 Direct3D's monitor (`GetAdapterMonitor`) is the same one as `al_get_monitor_info()`.
 This is the "window opens on the wrong monitor" bug, which is still present in
