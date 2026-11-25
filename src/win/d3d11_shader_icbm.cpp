@@ -366,9 +366,18 @@ static bool reflect(ALLEGRO_SHADER_D3D11 *s, ID3DBlob *code, int stage)
          bdesc.Usage = D3D11_USAGE_DYNAMIC;
          bdesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
          bdesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-         if (FAILED(s->display->dev->CreateBuffer(&bdesc, NULL, &c.buf))) {
-            refl->Release();
-            return false;
+         {
+            HRESULT hr = s->display->dev->CreateBuffer(&bdesc, NULL, &c.buf);
+            if (FAILED(hr)) {
+               /* a removed device: the shader is kept without its buffers
+                * (nothing draws until the display is made again) */
+               _al_d3d11_check_removed(s->display, hr, "CreateBuffer (constants)");
+               c.buf = NULL;
+               if (!s->display->removed) {
+                  refl->Release();
+                  return false;
+               }
+            }
          }
          cb_index = (int)s->cbufs[stage]->size();
          s->cbufs[stage]->push_back(c);
@@ -1210,13 +1219,25 @@ static bool d3d11_build_shader(ALLEGRO_SHADER *shader)
       }
    }
 
-   if (FAILED(d->dev->CreateVertexShader(vcode->GetBufferPointer(), vcode->GetBufferSize(), NULL, &s->vs)) ||
-       FAILED(d->dev->CreatePixelShader(pcode->GetBufferPointer(), pcode->GetBufferSize(), NULL, &s->ps))) {
-      set_log(shader, "CreateVertexShader/CreatePixelShader failed");
-      vcode->Release();
-      pcode->Release();
-      release_compiled(s);
-      return false;
+   {
+      HRESULT hr = d->dev->CreateVertexShader(vcode->GetBufferPointer(), vcode->GetBufferSize(), NULL, &s->vs);
+      if (SUCCEEDED(hr))
+         hr = d->dev->CreatePixelShader(pcode->GetBufferPointer(), pcode->GetBufferSize(), NULL, &s->ps);
+      if (FAILED(hr)) {
+         _al_d3d11_check_removed(d, hr, "CreateVertexShader/CreatePixelShader");
+         if (!d->removed) {
+            set_log(shader, "CreateVertexShader/CreatePixelShader failed");
+            vcode->Release();
+            pcode->Release();
+            release_compiled(s);
+            return false;
+         }
+         /* the device removed: the shader builds without its GPU objects, so
+          * a program that stops on a failed build goes on until it makes the
+          * display again (nothing draws on this one any more) */
+         if (s->vs) { s->vs->Release(); s->vs = NULL; }
+         if (s->ps) { s->ps->Release(); s->ps = NULL; }
+      }
    }
    s->vs_code = vcode;
    *s->ps_src = ps_full;
@@ -1310,7 +1331,7 @@ static bool d3d11_use_shader(ALLEGRO_SHADER *shader, ALLEGRO_DISPLAY *display, b
    ALLEGRO_DISPLAY_D3D11 *d = (ALLEGRO_DISPLAY_D3D11 *)display;
    (void)set_projview_matrix_from_display; /* set at every draw */
 
-   if (!_al_d3d11_is_d3d11_display(display) || !s->vs || !s->ps)
+   if (!_al_d3d11_is_d3d11_display(display) || ((!s->vs || !s->ps) && !d->removed))
       return false;
    if (d->shader != s)
       _al_d3d11_flush(d);
@@ -1697,6 +1718,8 @@ void _al_d3d11_shader_prepare_draw(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_SHADER_D3D1
 
       for (i = 0; i < cbs.size(); i++) {
          ICBM_D3D11_CBUF &cb = cbs[i];
+         if (!cb.buf)
+            continue; /* built on a removed device */
          if (cb.dirty) {
             D3D11_MAPPED_SUBRESOURCE m;
             if (SUCCEEDED(d->ctx->Map(cb.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {

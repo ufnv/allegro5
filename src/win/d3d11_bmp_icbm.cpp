@@ -191,6 +191,7 @@ static bool d3d11_upload_bitmap(ALLEGRO_BITMAP *bitmap)
    if (FAILED(hr)) {
       ALLEGRO_ERROR("CreateTexture2D %dx%d format %d failed: 0x%08X\n", td.Width, td.Height,
          (int)td.Format, (unsigned)hr);
+      _al_d3d11_check_removed(d, hr, "CreateTexture2D");
       return false;
    }
    e->tex->GetDesc(&td);
@@ -288,16 +289,32 @@ static bool read_back(ALLEGRO_BITMAP_EXTRA_D3D11 *e, int x, int y, int w, int h,
    ID3D11Texture2D *st = staging_for(e, w, h);
    D3D11_BOX box;
    D3D11_MAPPED_SUBRESOURCE m;
+   HRESULT hr;
    int r;
 
-   if (!st)
-      return false;
-   box.left = x; box.right = x + w;
-   box.top = y; box.bottom = y + h;
-   box.front = 0; box.back = 1;
-   d->ctx->CopySubresourceRegion(st, 0, 0, 0, 0, e->tex, 0, &box);
-   if (FAILED(d->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m)))
-      return false;
+   if (!d->removed && st) {
+      box.left = x; box.right = x + w;
+      box.top = y; box.bottom = y + h;
+      box.front = 0; box.back = 1;
+      d->ctx->CopySubresourceRegion(st, 0, 0, 0, 0, e->tex, 0, &box);
+      hr = d->ctx->Map(st, 0, D3D11_MAP_READ, 0, &m);
+      if (FAILED(hr))
+         _al_d3d11_check_removed(d, hr, "Map (read back)");
+      else
+         goto mapped;
+   }
+   else if (!st)
+      _al_d3d11_check_removed(d, S_OK, "staging texture");
+   /* the device removed: the texture holds nothing any more, the lock reads
+    * zeros (as a lost plain-D3D9 device's not preserved bitmaps) */
+   if (d->removed) {
+      for (r = 0; r < rows; r++)
+         memset(dst + r * pitch, 0, row_bytes);
+      return true;
+   }
+   return false;
+
+mapped:
    for (r = 0; r < rows; r++)
       memcpy(dst + r * pitch, (unsigned char *)m.pData + r * m.RowPitch, row_bytes);
    d->ctx->Unmap(st, 0);

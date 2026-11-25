@@ -17,6 +17,15 @@
  *    flip_sequential | discard (the default is the first that works);
  *    debug = true (the debug layer, if the SDK layers are installed);
  *    buffers = 2..4 (flip model back buffers, default 2).
+ *
+ *    A removed device (the GPU reset after a hang, the driver updated or
+ *    crashed, the adapter disabled or gone) does not come back: every call
+ *    fails from then on and the textures hold nothing. The first call that
+ *    reports it (the flip checks the device's removal reason every frame)
+ *    sends ALLEGRO_EVENT_DISPLAY_LOST once, al_is_d3d_device_lost() answers
+ *    true for good, the flip presents nothing and locks reading a bitmap get
+ *    zeros instead of failing. The program destroys the display and makes a
+ *    new one (a new device, on another adapter if this one is gone).
  */
 
 #include "d3d11_icbm.h"
@@ -125,6 +134,43 @@ void *al_get_d3d11_texture(ALLEGRO_BITMAP *bitmap)
 bool _al_d3d11_is_d3d11_display(ALLEGRO_DISPLAY *display)
 {
    return al_get_display_d3d11(display);
+}
+
+/* Marks the device removed when `hr` says so (S_OK: asks the device for its
+ * removal reason). Any thread; the event is sent once. */
+void _al_d3d11_check_removed(ALLEGRO_DISPLAY_D3D11 *d, HRESULT hr, const char *where)
+{
+   ALLEGRO_DISPLAY *disp = (ALLEGRO_DISPLAY *)d;
+   HRESULT reason;
+
+   if (!d || d->removed || !d->dev)
+      return;
+   if (hr == S_OK)
+      hr = d->dev->GetDeviceRemovedReason();
+   if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET && hr != DXGI_ERROR_DEVICE_HUNG &&
+         hr != DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+      return;
+   if (InterlockedExchange(&d->removed, 1) != 0)
+      return;
+   reason = d->dev->GetDeviceRemovedReason();
+   d->removed_reason = FAILED(reason) ? reason : hr;
+   ALLEGRO_ERROR("%s: device removed (0x%08X, reason 0x%08X)\n", where, (unsigned)hr, (unsigned)reason);
+
+   _al_event_source_lock(&disp->es);
+   if (_al_event_source_needs_to_generate_event(&disp->es)) {
+      ALLEGRO_EVENT event;
+      memset(&event, 0, sizeof(event));
+      event.display.type = ALLEGRO_EVENT_DISPLAY_LOST;
+      event.display.timestamp = al_get_time();
+      _al_event_source_emit_event(&disp->es, &event);
+   }
+   _al_event_source_unlock(&disp->es);
+}
+
+/* For al_is_d3d_device_lost (d3d_disp.cpp). */
+bool _al_d3d11_device_removed(ALLEGRO_DISPLAY *display)
+{
+   return al_get_display_d3d11(display) && ((ALLEGRO_DISPLAY_D3D11 *)display)->removed != 0;
 }
 
 ALLEGRO_DISPLAY_D3D11 *_al_d3d11_display_of(ALLEGRO_BITMAP *bitmap)
@@ -1677,13 +1723,13 @@ static void d3d11_flip_display(ALLEGRO_DISPLAY *disp)
    HRESULT hr;
 
    _al_d3d11_flush(d);
+   _al_d3d11_check_removed(d, S_OK, "flip");
+   if (d->removed)
+      return;
    if (d->hdr_mode)
       _al_d3d11_hdr_output(d);
    hr = d->swap->Present(interval, pflags);
-   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-      ALLEGRO_ERROR("Present: device removed (0x%08X, reason 0x%08X)\n", (unsigned)hr,
-         (unsigned)d->dev->GetDeviceRemovedReason());
-   }
+   _al_d3d11_check_removed(d, hr, "Present");
    d->occluded = (hr == DXGI_STATUS_OCCLUDED);
    /* the flip model unbinds the back buffer; the HDR pass bound its own */
    if ((d->flip_model || d->hdr_mode) && d->target)
@@ -1720,8 +1766,10 @@ static bool d3d11_acknowledge_resize(ALLEGRO_DISPLAY *disp)
    d->ctx->Flush();
    hr = d->swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN,
       (d->flip_model && d->allow_tearing) ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-   if (FAILED(hr))
+   if (FAILED(hr)) {
       ALLEGRO_ERROR("ResizeBuffers %dx%d failed: 0x%08X\n", w, h, (unsigned)hr);
+      _al_d3d11_check_removed(d, hr, "ResizeBuffers");
+   }
    else {
       disp->w = w;
       disp->h = h;

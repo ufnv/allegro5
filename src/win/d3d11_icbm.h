@@ -219,6 +219,10 @@ typedef struct ALLEGRO_DISPLAY_D3D11
    bool allow_tearing;
    int vsync;                      /* ALLEGRO_VSYNC: 0 default, 1 on, 2 off */
    bool occluded;
+   /* the device removed (GPU reset, driver updated or crashed, adapter
+    * gone): 1 from the first call that reports it, for good */
+   volatile LONG removed;
+   HRESULT removed_reason;
 
    ALLEGRO_BITMAP *backbuffer;
    DXGI_FORMAT bb_format;
@@ -286,6 +290,8 @@ ID3D11SamplerState *_al_d3d11_sampler_for(ALLEGRO_DISPLAY_D3D11 *d, ALLEGRO_BITM
    const ICBM_D3D11_SAMPLER_INFO *ov);
 void _al_d3d11_apply_scissor(ALLEGRO_DISPLAY_D3D11 *d);
 bool _al_d3d11_is_d3d11_display(ALLEGRO_DISPLAY *display);
+void _al_d3d11_check_removed(ALLEGRO_DISPLAY_D3D11 *d, HRESULT hr, const char *where);
+/* _al_d3d11_device_removed: aintwin.h (C linkage, for d3d_disp.cpp) */
 
 /* Flushes the display's vertex cache only on a thread that has the display
  * current (the one drawing): a lock on a worker thread must not touch it. */

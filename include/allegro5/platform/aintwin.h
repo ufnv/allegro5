@@ -225,6 +225,7 @@ bool _al_win_hide_mouse_cursor(ALLEGRO_DISPLAY *display);
    ALLEGRO_DISPLAY_INTERFACE* _al_display_d3d_driver(void);
    ALLEGRO_DISPLAY_INTERFACE* _al_display_d3d11_driver(void); /* ICBM: src/win/d3d11_disp_icbm.cpp */
    bool _al_icbm_d3d11_wanted(void); /* ICBM */
+   bool _al_d3d11_device_removed(ALLEGRO_DISPLAY *display); /* ICBM */
    void al_set_new_display_d3d11(bool on); /* ICBM: allegro_direct3d.h */
    int _al_d3d_get_num_display_modes(int format, int refresh_rate, int flags);
    ALLEGRO_DISPLAY_MODE* _al_d3d_get_display_mode(int index, int format,

@@ -2709,7 +2709,7 @@ void al_get_d3d_texture_position(ALLEGRO_BITMAP *bitmap, int *u, int *v)
  */
 bool al_is_d3d_device_lost(ALLEGRO_DISPLAY *display)
 {
-   if (!display || display->vt != vt) return false; /* ICBM: a Direct3D 11 display */
+   if (!display || display->vt != vt) return display && _al_d3d11_device_removed(display); /* ICBM: a Direct3D 11 display: its device removed */
    return ((ALLEGRO_DISPLAY_D3D *)display)->device_lost;
 }
 
