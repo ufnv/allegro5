@@ -19,7 +19,9 @@ For every project in <ICBM>/ICBMmber.sln (plus e1p and LPNG):
     AdditionalLibraryDirectories: Allegro build lib folders -> allegro5/lib,
     deps lib folders -> allegro5/deps/lib. Every <Link> that links Allegro gets
     allegro5/lib and allegro5/deps/lib as its FIRST two
-    AdditionalLibraryDirectories entries (ahead of $(OutDir)).
+    AdditionalLibraryDirectories entries (ahead of $(OutDir)); a group built
+    with the debug CRT (RuntimeLibrary MultiThreadedDebug) gets allegro5/lib/mtd
+    instead (the /MTd libraries, stage_for_icbm.py --debug-crt).
 All paths are written relative to the project. Line endings, BOM and the rest
 of the file are preserved. Safe to re-run.
 """
@@ -91,7 +93,8 @@ def fix_group(body, platform, p, nl):
     if platform == 'Win32':
         return body
 
-    lib_rules = [(is_deps_lib_dir, p['deps_lib']), (is_allegro_lib_dir, p['lib'])]
+    allegro_lib = p['lib_mtd'] if '>MultiThreadedDebug<' in body else p['lib']
+    lib_rules = [(is_deps_lib_dir, p['deps_lib']), (is_allegro_lib_dir, allegro_lib)]
 
     def lib(m):
         return m.group(1) + rewrite_list(m.group(2), lib_rules) + m.group(3)
@@ -102,7 +105,7 @@ def fix_group(body, platform, p, nl):
         deps = re.search(r'<AdditionalDependencies>(.*?)</AdditionalDependencies>', block, re.S)
         if not deps or not re.search(r'allegro[^;]*\.lib', deps.group(1), re.I):
             return block
-        first = (p['lib'], p['deps_lib'])
+        first = (allegro_lib, p['deps_lib'])
         ld = re.search(r'(<AdditionalLibraryDirectories>)(.*?)(</AdditionalLibraryDirectories>)', block, re.S)
         if ld:
             val = rewrite_list(ld.group(2), lib_rules, force_first=first)
@@ -129,7 +132,7 @@ def fix_project(text, paths, nl):
 def project_paths(icbm, project_dir):
     base = os.path.join(icbm, 'allegro5')
     rel = lambda *p: os.path.relpath(os.path.join(base, *p), project_dir)
-    return {'inc': rel('include'), 'lib': rel('lib'),
+    return {'inc': rel('include'), 'lib': rel('lib'), 'lib_mtd': rel('lib', 'mtd'),
             'deps_inc': rel('deps', 'include'), 'deps_lib': rel('deps', 'lib')}
 
 

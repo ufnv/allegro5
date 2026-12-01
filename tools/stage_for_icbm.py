@@ -3,6 +3,7 @@
 
     python stage_for_icbm.py <allegro source dir> <ICBM dir> [--config RelWithDebInfo]
                              [--deps <deps dir>] [--require-branch icbm-hdr]
+                             [--build-dir <allegro>/build] [--debug-crt]
 
 Creates (replacing any previous copy):
     <ICBM>/allegro5/include/allegro5/...  merged header tree: core headers, the
@@ -17,6 +18,11 @@ Creates (replacing any previous copy):
                                           configure_release.cmd uses; lib/old
                                           is skipped)
     <ICBM>/allegro5/VERSION.txt           where it came from
+
+--debug-crt (the /MTd build of configure_release.cmd <src> mtd, build_mtd):
+copies only the libraries and PDBs into <ICBM>/allegro5/lib/mtd (replacing
+it) for ICBM's Debug configurations; the rest of <ICBM>/allegro5 must already
+be staged from the same commit.
 """
 import os
 import shutil
@@ -43,6 +49,29 @@ def copy_tree(src, dst, owner, seen):
             shutil.copy2(s, d)
 
 
+def stage_debug_crt(src, dest, libdir):
+    if not os.path.isfile(os.path.join(dest, 'VERSION.txt')):
+        sys.exit('%s is not staged yet - stage the /MT build first' % dest)
+    lib = os.path.join(dest, 'lib', 'mtd')
+    if os.path.isdir(lib):
+        shutil.rmtree(lib)
+    os.makedirs(lib)
+    n = 0
+    for name in sorted(os.listdir(libdir)):
+        if name.endswith(('.lib', '.pdb')):
+            shutil.copy2(os.path.join(libdir, name), lib)
+            n += 1
+    try:
+        rev = subprocess.run(['git', '-C', src, 'log', '-1', '--format=%h %d %s'],
+                             capture_output=True, text=True).stdout.strip()
+    except OSError:
+        rev = '?'
+    with open(os.path.join(dest, 'VERSION.txt'), 'a') as f:
+        f.write('lib/mtd: the same libraries with the debug CRT (/MTd) for Debug, from %s\n'
+                '         commit: %s\n' % (libdir, rev))
+    print('staged %d /MTd Allegro lib/pdb files into %s' % (n, lib))
+
+
 def main():
     args = sys.argv[1:]
     config = 'RelWithDebInfo'
@@ -55,6 +84,14 @@ def main():
         i = args.index('--config')
         config = args[i + 1]
         del args[i:i + 2]
+    build = None
+    if '--build-dir' in args:
+        i = args.index('--build-dir')
+        build = args[i + 1]
+        del args[i:i + 2]
+    debug_crt = '--debug-crt' in args
+    if debug_crt:
+        args.remove('--debug-crt')
     branch = None
     if '--require-branch' in args:
         i = args.index('--require-branch')
@@ -68,12 +105,15 @@ def main():
                              capture_output=True, text=True).stdout.strip()
         if cur != branch:
             sys.exit('%s is on branch %s, not %s: not staged into ICBM' % (src, cur or '?', branch))
-    build = os.path.join(src, 'build')
+    build = os.path.abspath(build) if build else os.path.join(src, 'build')
     libdir = os.path.join(build, 'lib', config)
     if not os.path.isfile(os.path.join(libdir, 'allegro-static.lib')):
         sys.exit('no allegro-static.lib in %s - build Allegro first' % libdir)
 
     dest = os.path.join(icbm, 'allegro5')
+    if debug_crt:
+        stage_debug_crt(src, dest, libdir)
+        return
     if os.path.isdir(dest):
         shutil.rmtree(dest)
     inc = os.path.join(dest, 'include', 'allegro5')
