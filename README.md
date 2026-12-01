@@ -169,7 +169,18 @@ the 13 libraries ICBM links, then runs `stage_for_icbm.py` into
 `../../ICBM/allegro5` (cache variable `ICBM_DIR`), headers, libs and deps from
 the same build. It refuses to stage from any branch but `ICBM_BRANCH`
 (`icbm-hdr`). `tools/icbm_stage.cmake` adds the target through
-`CMAKE_PROJECT_INCLUDE`; Allegro's CMake files are not changed. By hand:
+`CMAKE_PROJECT_INCLUDE`; Allegro's CMake files are not changed.
+
+ICBM's Debug configurations (/MTd) cannot link the /MT libraries: the
+Direct3D 11 driver's C++ files use the STL, which records the CRT and the
+iterator debug level in the objects (LNK2038). So `ICBM_STAGE` then builds the
+same commit a second time in `build_mtd` (`configure_release.cmd <src> mtd` on
+first use: the same options, still RelWithDebInfo and no DEBUGMODE, only /MTd)
+and stages those libraries into `ICBM\allegro5\lib\mtd`, which the Debug
+configurations of ICBM and EEViewer search first. GDI+ is off in both trees
+(`CMAKE_DISABLE_FIND_PACKAGE_GDIPLUS`): the old tree never found it, and with it
+the image addon would load PNG/JPEG through GDI+ instead of libpng/libjpeg.
+By hand:
 
 ```
 python tools/stage_for_icbm.py ../allegro5_latest/allegro5 ../ICBM --require-branch icbm-hdr
