@@ -271,6 +271,23 @@ static void test_ts_buffers(bool is_opengl)
 
 /* ----------------------------------------------------------------- font */
 
+/* A solid box as high as the digits, one pixel from the pen, 3 pixels of advance after it. */
+static int custom_glyph_calls = 0;
+
+static bool custom_glyph(int32_t codepoint, ALLEGRO_TTF_CUSTOM_GLYPH *g, unsigned char *coverage)
+{
+   (void)codepoint;
+   custom_glyph_calls++;
+   if (!coverage) {
+      g->width = g->height = g->digit_height;
+      g->left = 1;
+      g->advance = g->width + 4;
+   }
+   else
+      memset(coverage, 255, g->width * g->height);
+   return true;
+}
+
 static void test_font(const char *ttf)
 {
    printf("[font]\n");
@@ -304,6 +321,37 @@ static void test_font(const char *ttf)
    CHECK(lit > 20 && lit < 400, "text renders (%d lit pixels, bitmap format %d)", lit, al_get_bitmap_format(t));
    al_set_target_backbuffer(al_get_current_display());
    al_destroy_bitmap(t);
+
+   /* A character the application draws (U+1F552), in the font itself, colour and monochrome. */
+   CHECK(al_set_ttf_custom_glyph(0x1F552, custom_glyph), "custom glyph registered");
+   for (int mono = 0; mono < 2; mono++) {
+      ALLEGRO_FONT *cf = al_load_ttf_font(ttf, 20, mono ? ALLEGRO_TTF_MONOCHROME : 0);
+      custom_glyph_calls = 0;
+      int gx = 0, gy = 0, gw = 0, gh = 0;
+      al_get_glyph_dimensions(cf, 0x1F552, &gx, &gy, &gw, &gh);
+      int advance = al_get_glyph_advance(cf, 0x1F552, '7');
+      int wide = al_get_text_width(cf, "\xF0\x9F\x95\x92" "7:05"), digits = al_get_text_width(cf, "7:05");
+      CHECK(gw > 8 && gh == gw && gx == 1 && advance == gw + 4, "custom glyph measured (%d x %d at %d, advance %d, mono %d)", gw, gh, gx, advance, mono);
+      CHECK(wide == digits + advance, "text with it measured (%d = %d + %d)", wide, digits, advance);
+      CHECK(gy + gh == al_get_font_ascent(cf), "it stands on the baseline (%d + %d, ascent %d)", gy, gh, al_get_font_ascent(cf));
+
+      ALLEGRO_BITMAP *c = al_create_bitmap(64, 32);
+      al_set_target_bitmap(c);
+      al_clear_to_color(al_map_rgba(0, 0, 0, 0));
+      al_draw_text(cf, al_map_rgb(255, 255, 255), 2, 2, 0, "\xF0\x9F\x95\x92");
+      int on = 0;
+      for (int yy = 0; yy < 32; yy++)
+         for (int xx = 0; xx < 64; xx++)
+            if (al_get_pixel(c, xx, yy).r > 0.9f) on++;
+      CHECK(on == gw * gh, "it draws whole (%d pixels, expected %d)", on, gw * gh);
+      CHECK(al_get_pixel(c, 2 + gx, 2 + gy).r > 0.9f && al_get_pixel(c, 2 + gx - 1, 2 + gy).r < 0.1f, "at its place");
+      CHECK(custom_glyph_calls == 2, "asked for once per font (%d calls)", custom_glyph_calls);
+      al_set_target_backbuffer(al_get_current_display());
+      al_destroy_bitmap(c);
+      al_destroy_font(cf);
+   }
+   al_set_ttf_custom_glyph(0x1F552, NULL);
+
    al_destroy_font(font);
 }
 

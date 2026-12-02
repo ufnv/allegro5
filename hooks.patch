@@ -567,6 +567,34 @@ index 932759fc3a1250f923692f36ff584cb751f3a5ef..3b22aa0573e92e823cf9fb72c09bf1b8
     return _al_create_index_buffer(index_size, initial_data, num_indices, flags);
  }
  
+diff --git a/addons/ttf/allegro5/allegro_ttf.h b/addons/ttf/allegro5/allegro_ttf.h
+index ce8a7106379d96e2b7db897b820e52ab996e7524..e9e605029c665861ac577e971243531c90c3eaad 100644
+--- a/addons/ttf/allegro5/allegro_ttf.h
++++ b/addons/ttf/allegro5/allegro_ttf.h
+@@ -43,6 +43,23 @@ ALLEGRO_TTF_FUNC(bool, al_is_ttf_addon_initialized, (void));
+ ALLEGRO_TTF_FUNC(void, al_shutdown_ttf_addon, (void));
+ ALLEGRO_TTF_FUNC(uint32_t, al_get_allegro_ttf_version, (void));
+ 
++/* ICBM: a character the application draws itself, part of every scalable TTF font (addons/ttf/ttf_icbm.inc).
++ * The function is called twice per glyph and font: with coverage NULL to set the sizes (the font's are given), then to
++ * fill coverage (width * height bytes, 0 .. 255, cleared before). False or no size: an empty glyph. The character
++ * replaces the font's own. Register before fonts use it; a NULL function takes it back.
++ */
++typedef struct ALLEGRO_TTF_CUSTOM_GLYPH {
++   int ascent, descent;             /* given: the font's, in pixels */
++   int digit_height, digit_advance; /* given: the digit 0's top above the baseline, its advance */
++   int width, height;               /* the picture */
++   int left, top;                   /* its left edge from the pen; its top above the baseline (starts as digit_height) */
++   int advance;
++} ALLEGRO_TTF_CUSTOM_GLYPH;
++
++typedef bool (*ALLEGRO_TTF_CUSTOM_GLYPH_FUNC)(int32_t codepoint, ALLEGRO_TTF_CUSTOM_GLYPH *glyph, unsigned char *coverage);
++
++ALLEGRO_TTF_FUNC(bool, al_set_ttf_custom_glyph, (int32_t codepoint, ALLEGRO_TTF_CUSTOM_GLYPH_FUNC func));
++
+ #ifdef __cplusplus
+    }
+ #endif
 diff --git a/addons/ttf/ttf.c b/addons/ttf/ttf.c
 index c2c894b9aa29aa07f6936b85b402de0d46d955e6..55bdf5967a73e5a4c10331c6da51ef7ea2e9a65c 100644
 --- a/addons/ttf/ttf.c
